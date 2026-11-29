@@ -104,8 +104,10 @@ export async function POST(req: NextRequest) {
     if (!target) return NextResponse.json({ error: 'Asset not found' }, { status: 404 })
     if (target.mux_upload_id) return NextResponse.json({ error: 'This asset already has a file' }, { status: 400 })
 
+    // The id as the database spells it: it goes into the B2 key and Mux's
+    // passthrough, which are compared as plain text.
     const original = await beginOriginalUpload({
-      userId: user.id, projectId: target.project_id, assetId: fulfill_asset_id, name, contentType: content_type, sizeBytes,
+      userId: user.id, projectId: target.project_id, assetId: target.id, name, contentType: content_type, sizeBytes,
     })
     if (!original) return NextResponse.json(START_FAILED, { status: 502 })
 

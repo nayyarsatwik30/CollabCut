@@ -8,3 +8,5 @@
 ALTER TABLE assets ADD COLUMN IF NOT EXISTS original_b2_key text;
 ALTER TABLE assets ADD COLUMN IF NOT EXISTS original_file_name text;
 ALTER TABLE assets ADD COLUMN IF NOT EXISTS original_content_type text;
+-- Claimed by the one request allowed to create the original's Mux asset.
+ALTER TABLE assets ADD COLUMN IF NOT EXISTS mux_ingest_claimed_at timestamptz;

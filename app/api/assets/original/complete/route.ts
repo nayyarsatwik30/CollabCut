@@ -13,7 +13,7 @@ import { migrationDb } from '@/lib/migrationDb'
 import { b2, B2_BUCKET } from '@/lib/b2'
 import { MIN_PART_SIZE } from '@/lib/raw-upload-token'
 import {
-  authorizeOriginalUpload, createMuxAssetFromOriginal, toRowUploadId, type OriginalTokenPayload,
+  authorizeOriginalUpload, ingestOriginal, toRowUploadId, type OriginalTokenPayload,
 } from '@/lib/asset-original'
 
 const UNFINISHED = "The upload didn't finish properly. Please try again."
@@ -30,8 +30,8 @@ async function listAllParts(key: string, uploadId: string): Promise<Part[]> {
 }
 
 // Finishes the original's B2 upload, then has Mux ingest it. Safe to call any
-// number of times: every step is skipped once its result is recorded, and a
-// Mux asset is never created twice for one row.
+// number of times: every step is skipped once its result is recorded, and only
+// the caller that claims the row may create its Mux asset.
 export async function POST(req: NextRequest) {
   const auth = await requireAuth(req)
   if ('error' in auth) return auth.error
@@ -41,10 +41,29 @@ export async function POST(req: NextRequest) {
   if ('error' in gate) return gate.error
   const { payload } = gate
 
-  // Serialized per asset with a session-level advisory lock (needs a direct,
-  // non-pooled connection; every query under the lock uses this one client).
-  // A concurrent call never touches B2 or Mux - it answers 409 and the client
-  // retries.
+  const failure = await storeUnderLock(payload)
+  if (failure) return failure
+
+  // Mux ingests the original server-to-server. The B2 object stays put if this
+  // fails.
+  try {
+    const result = await ingestOriginal(payload.assetId, payload.key)
+    if (result === 'ingested') return NextResponse.json({ success: true })
+    if (result === 'busy') {
+      return NextResponse.json({ error: 'Your file is saved, but processing has not started yet. Please check back in a few minutes.' }, { status: 409 })
+    }
+    return NextResponse.json({ error: 'Your file is saved, but processing could not start. Please try again in a few minutes.' }, { status: 502 })
+  } catch (err) {
+    console.error('asset original complete failed', (err as Error).name)
+    return NextResponse.json({ error: 'Could not finish the upload. Please try again.' }, { status: 502 })
+  }
+}
+
+// Serialized per asset with a session-level advisory lock (needs a direct,
+// non-pooled connection; every query under the lock uses this one client).
+// A concurrent call never touches B2 - it answers 409 and the client retries.
+// Returns an error response, or null once the original is recorded.
+async function storeUnderLock(payload: OriginalTokenPayload): Promise<NextResponse | null> {
   const lockName = `asset-original:${payload.assetId}`
   const lockClient = await migrationDb.connect()
   let locked = false
@@ -55,7 +74,17 @@ export async function POST(req: NextRequest) {
     if (!locked) {
       return NextResponse.json({ error: 'This upload is already being finalized - try again in a moment.' }, { status: 409 })
     }
-    return await finalize(lockClient, payload)
+    const rowResult = await lockClient.query(
+      `SELECT original_b2_key FROM assets WHERE id = $1 AND deleted_at IS NULL`,
+      [payload.assetId]
+    )
+    const row = rowResult.rows[0]
+    if (!row) return NextResponse.json({ error: 'This upload is no longer active.' }, { status: 409 })
+    if (row.original_b2_key) return null
+    return await storeOriginal(lockClient, payload)
+  } catch (err) {
+    console.error('asset original complete failed', (err as Error).name)
+    return NextResponse.json({ error: 'Could not finish the upload. Please try again.' }, { status: 502 })
   } finally {
     if (locked) {
       try {
@@ -66,43 +95,6 @@ export async function POST(req: NextRequest) {
     }
     // A connection whose unlock failed is destroyed so the lock can't leak.
     lockClient.release(unlockFailed ? true : undefined)
-  }
-}
-
-async function finalize(db: PoolClient, payload: OriginalTokenPayload): Promise<NextResponse> {
-  try {
-    const rowResult = await db.query(
-      `SELECT original_b2_key, mux_asset_id FROM assets WHERE id = $1 AND deleted_at IS NULL`,
-      [payload.assetId]
-    )
-    const row = rowResult.rows[0]
-    if (!row) return NextResponse.json({ error: 'This upload is no longer active.' }, { status: 409 })
-
-    // Double submit: nothing left to do.
-    if (row.mux_asset_id) return NextResponse.json({ success: true })
-
-    if (!row.original_b2_key) {
-      const failure = await storeOriginal(db, payload)
-      if (failure) return failure
-    }
-
-    // Mux ingests the original server-to-server. The B2 object stays put if
-    // this fails; the client simply calls complete again.
-    let muxAssetId: string
-    try {
-      muxAssetId = await createMuxAssetFromOriginal(payload.assetId, payload.key)
-    } catch (err) {
-      console.error('asset original mux ingest failed', (err as Error).name)
-      return NextResponse.json({ error: 'Your file is saved, but processing could not start. Please try again in a moment.' }, { status: 502 })
-    }
-    await db.query(
-      `UPDATE assets SET mux_asset_id = $1 WHERE id = $2 AND mux_asset_id IS NULL`,
-      [muxAssetId, payload.assetId]
-    )
-    return NextResponse.json({ success: true })
-  } catch (err) {
-    console.error('asset original complete failed', (err as Error).name)
-    return NextResponse.json({ error: 'Could not finish the upload. Please try again.' }, { status: 502 })
   }
 }
 

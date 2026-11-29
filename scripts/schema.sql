@@ -88,6 +88,7 @@ CREATE TABLE assets (
   original_b2_key text,
   original_file_name text,
   original_content_type text,
+  mux_ingest_claimed_at timestamptz,
   mux_ready_at timestamptz,
   created_at timestamptz DEFAULT now(),
   deleted_at timestamptz,

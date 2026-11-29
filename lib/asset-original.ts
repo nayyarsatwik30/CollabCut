@@ -2,6 +2,7 @@ import { createHmac, timingSafeEqual } from 'crypto'
 import { NextResponse } from 'next/server'
 import { AbortMultipartUploadCommand, CreateMultipartUploadCommand, GetObjectCommand } from '@aws-sdk/client-s3'
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner'
+import { NotFoundError, RateLimitError } from '@mux/mux-node'
 import { b2, B2_BUCKET } from '@/lib/b2'
 import { migrationDb } from '@/lib/migrationDb'
 import { projectMembership } from '@/lib/api-auth'
@@ -191,33 +192,190 @@ export async function abortOriginalUpload(key: string, b2UploadId: string): Prom
   })
 }
 
+// ─── Mux ingest ──────────────────────────────────────────────────────────────
+// The Mux plan allows only a few assets, so a row must never end up with two:
+// one atomic claim decides who may create it, Mux is searched before every
+// create, a create is never blindly re-sent, and the webhook deletes any extra.
+
 const MUX_INGEST_URL_TTL_SECONDS = 2 * 60 * 60
 const MUX_CREATE_ATTEMPTS = 3
+// How long one ingest run holds a row. Longer than a run normally lasts, and
+// long enough for a create whose reply was lost to show up in Mux.
+const INGEST_LEASE_MINUTES = 5
+const MUX_REQUEST = { timeout: 30_000, maxRetries: 1 }
+// No automatic re-send: a second POST could create a second asset.
+const MUX_CREATE_REQUEST = { timeout: 60_000, maxRetries: 0 }
 
-// Creates the Mux asset for an uploaded original by giving Mux a presigned B2
-// URL to pull from. Settings are identical to the old direct-upload path;
-// passthrough carries our asset id so the webhook can match the row even if it
-// arrives before mux_asset_id is stored. Retried a couple of times; throws if
-// every attempt fails.
-export async function createMuxAssetFromOriginal(assetId: string, key: string): Promise<string> {
+type MuxAsset = Awaited<ReturnType<typeof video.assets.retrieve>>
+
+async function deleteMuxAsset(muxAssetId: string): Promise<void> {
+  try {
+    await video.assets.delete(muxAssetId, MUX_REQUEST)
+  } catch (err) {
+    if (!(err instanceof NotFoundError)) throw err
+  }
+}
+
+// Mux can't filter its asset list by passthrough, so every asset is read and
+// matched here (the account only holds a few).
+async function findMuxAssets(assetId: string): Promise<MuxAsset[]> {
+  const found: MuxAsset[] = []
+  for await (const muxAsset of video.assets.list({ limit: 100 }, MUX_REQUEST)) {
+    if (muxAsset.passthrough === assetId) found.push(muxAsset)
+  }
+  return found
+}
+
+// Records the row's Mux asset unless it already has one, in a single statement.
+// Returns the id the row holds afterwards, or null if there is no such row.
+async function keepMuxAsset(assetId: string, muxAssetId: string): Promise<string | null> {
+  const result = await migrationDb.query(
+    `UPDATE assets SET mux_asset_id = COALESCE(mux_asset_id, $1)
+     WHERE id = $2 AND original_b2_key IS NOT NULL
+     RETURNING mux_asset_id`,
+    [muxAssetId, assetId]
+  )
+  return result.rows[0]?.mux_asset_id ?? null
+}
+
+// Stores what Mux reports for a ready asset. A row only leaves "processing"
+// once a playback id exists - otherwise the review page would show a player
+// with no stream. `uploadId` matches assets uploaded straight to Mux, before
+// originals moved to B2.
+export async function markMuxAssetReady(ready: {
+  muxAssetId: string
+  uploadId: string | null
+  playbackId: string | null
+  durationSec: number | null
+}): Promise<void> {
+  const { muxAssetId, uploadId, playbackId, durationSec } = ready
+  const updated = await migrationDb.query(
+    `UPDATE assets
+     SET mux_asset_id = $1,
+         duration_sec = $2
+         ${playbackId ? ", mux_playback_id = $4, status = 'in_review'" : ''}
+     WHERE mux_asset_id = $1 OR mux_upload_id = $3
+     RETURNING id, project_id`,
+    playbackId ? [muxAssetId, durationSec, uploadId, playbackId] : [muxAssetId, durationSec, uploadId]
+  )
+  const asset = updated.rows[0]
+
+  // First asset in this project to ever finish processing becomes the
+  // permanent project-card cover, never overwritten again (see
+  // lib/project-covers.ts). The IS NULL guard makes this a no-op once a
+  // project already has a pin, safely even under concurrent webhooks.
+  if (playbackId && asset) {
+    await migrationDb.query(
+      `UPDATE projects
+       SET cover_asset_id = $1, cover_playback_id = $2
+       WHERE id = $3 AND cover_asset_id IS NULL`,
+      [asset.id, playbackId, asset.project_id]
+    )
+  }
+}
+
+async function adoptMuxAsset(assetId: string, muxAsset: MuxAsset): Promise<void> {
+  // Another asset already recorded, or the row was permanently deleted while
+  // Mux was working: this one must not stay behind.
+  if ((await keepMuxAsset(assetId, muxAsset.id)) !== muxAsset.id) {
+    await deleteMuxAsset(muxAsset.id)
+    return
+  }
+  // An asset found by searching may have become ready before it was recorded.
+  const playbackId = muxAsset.playback_ids?.[0]?.id
+  if (muxAsset.status === 'ready' && playbackId) {
+    await markMuxAssetReady({ muxAssetId: muxAsset.id, uploadId: null, playbackId, durationSec: muxAsset.duration ?? null })
+  }
+}
+
+// Gives Mux a presigned B2 URL to pull the original from. Settings are
+// identical to the old direct-upload path; passthrough carries our asset id,
+// which is how an asset is found again and how the webhook matches the row.
+// The caller must hold the row's claim.
+async function createMuxAssetOnce(assetId: string, key: string): Promise<void> {
   const url = await getSignedUrl(b2, new GetObjectCommand({ Bucket: B2_BUCKET, Key: key }), {
     expiresIn: MUX_INGEST_URL_TTL_SECONDS,
   })
-  let lastError: unknown
-  for (let attempt = 1; attempt <= MUX_CREATE_ATTEMPTS; attempt++) {
+  for (let attempt = 1; ; attempt++) {
+    // Look first: an earlier create whose reply was lost may have succeeded.
+    const existing = await findMuxAssets(assetId)
+    const usable = existing.find((muxAsset) => muxAsset.status !== 'errored')
+    for (const extra of existing) {
+      if (extra !== usable) await deleteMuxAsset(extra.id)
+    }
+    if (usable) return adoptMuxAsset(assetId, usable)
+
     try {
-      const asset = await video.assets.create({
-        inputs: [{ url }],
-        playback_policy: ['public'],
-        mp4_support: 'capped-1080p',
-        video_quality: 'plus',
-        passthrough: assetId,
-      })
-      return asset.id
+      const created = await video.assets.create(
+        {
+          inputs: [{ url }],
+          playback_policy: ['public'],
+          mp4_support: 'capped-1080p',
+          video_quality: 'plus',
+          passthrough: assetId,
+        },
+        MUX_CREATE_REQUEST,
+      )
+      return await adoptMuxAsset(assetId, created)
     } catch (err) {
-      lastError = err
-      if (attempt < MUX_CREATE_ATTEMPTS) await new Promise((resolve) => setTimeout(resolve, 1000 * attempt))
+      // Only a rate limit proves nothing was created. After any other failure
+      // the request may have reached Mux, so there is no second create in this
+      // run - the next one starts after the lease and looks first.
+      if (!(err instanceof RateLimitError) || attempt >= MUX_CREATE_ATTEMPTS) throw err
+      await new Promise((resolve) => setTimeout(resolve, 1000 * attempt))
     }
   }
-  throw lastError
+}
+
+export type IngestResult = 'ingested' | 'busy' | 'failed'
+
+// Has Mux ingest a stored original, at most one caller at a time.
+export async function ingestOriginal(assetId: string, key: string): Promise<IngestResult> {
+  const claim = await migrationDb.query(
+    `UPDATE assets SET mux_ingest_claimed_at = now()
+     WHERE id = $1 AND deleted_at IS NULL AND original_b2_key IS NOT NULL AND mux_asset_id IS NULL
+       AND (mux_ingest_claimed_at IS NULL OR mux_ingest_claimed_at < now() - make_interval(mins => $2))
+     RETURNING id`,
+    [assetId, INGEST_LEASE_MINUTES]
+  )
+  if (!claim.rows[0]) {
+    const row = await migrationDb.query(`SELECT mux_asset_id FROM assets WHERE id = $1`, [assetId])
+    return row.rows[0]?.mux_asset_id ? 'ingested' : 'busy'
+  }
+  try {
+    await createMuxAssetOnce(assetId, key)
+    return 'ingested'
+  } catch (err) {
+    console.error('asset original mux ingest failed', (err as Error).name)
+    return 'failed'
+  }
+}
+
+// For webhook events about an asset created from an original. Returns false when
+// the event must be ignored: its Mux asset is a duplicate (deleted here) or no
+// longer exists. Throws if Mux or the database fails, so Mux redelivers.
+export async function reconcileOriginalMuxAsset(assetId: string, muxAssetId: string): Promise<boolean> {
+  const result = await migrationDb.query(
+    `SELECT mux_asset_id FROM assets WHERE id = $1 AND original_b2_key IS NOT NULL`,
+    [assetId]
+  )
+  const row = result.rows[0]
+  // No such row: leave the Mux asset alone, it may belong to another database.
+  if (!row || row.mux_asset_id === muxAssetId) return true
+
+  if (!row.mux_asset_id) {
+    // A late event can describe an asset that has since been deleted;
+    // recording that one would shut out the real asset.
+    try {
+      await video.assets.retrieve(muxAssetId, MUX_REQUEST)
+    } catch (err) {
+      if (err instanceof NotFoundError) return false
+      throw err
+    }
+  }
+
+  const kept = await keepMuxAsset(assetId, muxAssetId)
+  if (kept === null || kept === muxAssetId) return true
+  await deleteMuxAsset(muxAssetId)
+  return false
 }

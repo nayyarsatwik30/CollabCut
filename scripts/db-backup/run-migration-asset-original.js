@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// Applies scripts/migration-asset-original-b2.sql (three ADD COLUMN IF NOT
-// EXISTS statements) in one transaction, then verifies the columns exist.
+// Applies scripts/migration-asset-original-b2.sql (ADD COLUMN IF NOT EXISTS
+// statements) in one transaction, then verifies the columns exist.
 // Usage: node scripts/db-backup/run-migration-asset-original.js
 // Credentials: DATABASE_* env vars, else the gitignored .env.migration. Only
 // host and database name are ever printed.
@@ -11,7 +11,7 @@ const { Client } = require('pg');
 
 const REPO = path.resolve(__dirname, '..', '..');
 const NEEDED = ['DATABASE_HOST', 'DATABASE_PORT', 'DATABASE_NAME', 'DATABASE_USER', 'DATABASE_PASSWORD'];
-const COLUMNS = ['original_b2_key', 'original_file_name', 'original_content_type'];
+const COLUMNS = ['original_b2_key', 'original_file_name', 'original_content_type', 'mux_ingest_claimed_at'];
 
 function fail(msg) {
   let s = String(msg);
