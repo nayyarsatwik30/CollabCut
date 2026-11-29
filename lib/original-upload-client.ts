@@ -120,8 +120,11 @@ function putPart(url: string, blob: Blob, onLoaded: (bytes: number) => void, sig
   })
 }
 
-async function fetchPartUrl(uploadToken: string, partNumber: number): Promise<string> {
-  const data = await postJson('/api/assets/original/part', { uploadToken, partNumbers: [partNumber] })
+// Also swaps in the renewed token the server sends back, which is what keeps a
+// days-long upload authorized: every later request must use the newest one.
+async function fetchPartUrl(session: OriginalUploadSession, partNumber: number): Promise<string> {
+  const data = await postJson('/api/assets/original/part', { uploadToken: session.uploadToken, partNumbers: [partNumber] })
+  if (typeof data.uploadToken === 'string') session.uploadToken = data.uploadToken
   const urls = data.urls as { partNumber: number; url: string }[] | undefined
   const url = urls?.find((u) => u.partNumber === partNumber)?.url
   if (!url) throw new UploadHttpError('Could not prepare the upload. Please try again.', 502)
@@ -142,7 +145,7 @@ async function uploadPart(file: File, session: OriginalUploadSession, partNumber
     await waitForOnline(handlers)
     let sending = false
     try {
-      url ??= await fetchPartUrl(session.uploadToken, partNumber)
+      url ??= await fetchPartUrl(session, partNumber)
       sending = true
       await putPart(url, blob, onLoaded, handlers.signal)
       handlers.onStatus('')
@@ -164,7 +167,8 @@ async function uploadPart(file: File, session: OriginalUploadSession, partNumber
 
 // Uploads every part, then finalizes. Resolves only once the server confirmed
 // the whole file; rejects with UploadCancelledError when cancelled.
-export async function uploadOriginal(file: File, session: OriginalUploadSession, handlers: Handlers): Promise<void> {
+export async function uploadOriginal(file: File, started: OriginalUploadSession, handlers: Handlers): Promise<void> {
+  const session = { ...started } // its token is replaced as the upload goes
   const reportProgress = (bytes: number) => handlers.onProgress(Math.min(99, Math.floor((bytes / file.size) * 100)))
 
   let uploadedBytes = 0

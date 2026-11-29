@@ -3,7 +3,9 @@ import { UploadPartCommand } from '@aws-sdk/client-s3'
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner'
 import { requireAuth } from '@/lib/api-auth'
 import { b2, B2_BUCKET } from '@/lib/b2'
-import { MAX_PART_URLS_PER_REQUEST, ORIGINAL_PART_SIZE, authorizeOriginalUpload } from '@/lib/asset-original'
+import {
+  MAX_PART_URLS_PER_REQUEST, ORIGINAL_PART_SIZE, authorizeOriginalUpload, signOriginalToken,
+} from '@/lib/asset-original'
 
 const URL_TTL_SECONDS = 60 * 60
 
@@ -50,7 +52,8 @@ export async function POST(req: NextRequest) {
         return { partNumber, url }
       }),
     )
-    return NextResponse.json({ urls })
+    // The renewed token replaces the one just used (see MAX_UPLOAD_AGE_MS).
+    return NextResponse.json({ urls, uploadToken: signOriginalToken(payload) })
   } catch (err) {
     console.error('asset original part presign failed', (err as Error).name)
     return NextResponse.json({ error: 'Could not prepare the upload. Please try again.' }, { status: 502 })

@@ -20,6 +20,10 @@ export const ORIGINAL_PART_SIZE = PART_SIZE
 // B2/S3 allow at most 10,000 parts per multipart upload.
 export const MAX_ORIGINAL_PARTS = 10_000
 export const MAX_PART_URLS_PER_REQUEST = 5
+// A slow uplink can need days. Each request for a part URL renews the token for
+// TOKEN_TTL_MS, so only an upload idle that long expires - but never past this
+// much after it started.
+const MAX_UPLOAD_AGE_MS = 7 * 24 * 60 * 60 * 1000
 
 // The row's mux_upload_id doubles as the "this asset has a file / is mid-upload"
 // marker across the app (placeholder detection, polling, the cancel token).
@@ -75,6 +79,7 @@ export interface OriginalTokenPayload {
   contentType: string
   declaredSize: number
   totalParts: number
+  startedAt: number
   expiresAt: number
 }
 
@@ -86,8 +91,10 @@ function sign(body: string): string {
   return createHmac('sha256', secret).update(`asset-original:${body}`).digest('base64url')
 }
 
+// Also renews: signing a verified payload again moves its expiry forward.
 export function signOriginalToken(payload: Omit<OriginalTokenPayload, 'expiresAt'>): string {
-  const body = Buffer.from(JSON.stringify({ ...payload, expiresAt: Date.now() + TOKEN_TTL_MS })).toString('base64url')
+  const expiresAt = Math.min(Date.now() + TOKEN_TTL_MS, payload.startedAt + MAX_UPLOAD_AGE_MS)
+  const body = Buffer.from(JSON.stringify({ ...payload, expiresAt })).toString('base64url')
   return `${body}.${sign(body)}`
 }
 
@@ -177,6 +184,7 @@ export async function startOriginalUpload(args: {
     contentType,
     declaredSize: args.sizeBytes,
     totalParts,
+    startedAt: Date.now(),
   })
   return {
     key,
