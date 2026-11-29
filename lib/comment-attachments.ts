@@ -100,6 +100,7 @@ export async function deleteB2Objects(keys: string[]): Promise<void> {
 interface ObjectVersion {
   Key: string
   VersionId: string
+  isDeleteMarker: boolean
 }
 
 // Every stored version and delete marker of every object whose key starts with
@@ -112,9 +113,13 @@ async function listB2Versions(prefix: string): Promise<ObjectVersion[]> {
     const page = await b2.send(new ListObjectVersionsCommand({
       Bucket: B2_BUCKET, Prefix: prefix, KeyMarker: keyMarker, VersionIdMarker: versionIdMarker,
     }))
-    for (const { Key, VersionId } of [...(page.Versions ?? []), ...(page.DeleteMarkers ?? [])]) {
-      if (Key && VersionId) versions.push({ Key, VersionId })
+    const add = (entries: { Key?: string; VersionId?: string }[], isDeleteMarker: boolean) => {
+      for (const { Key, VersionId } of entries) {
+        if (Key && VersionId) versions.push({ Key, VersionId, isDeleteMarker })
+      }
     }
+    add(page.Versions ?? [], false)
+    add(page.DeleteMarkers ?? [], true)
     keyMarker = page.IsTruncated ? page.NextKeyMarker : undefined
     versionIdMarker = page.IsTruncated ? page.NextVersionIdMarker : undefined
   } while (keyMarker)
@@ -124,8 +129,8 @@ async function listB2Versions(prefix: string): Promise<ObjectVersion[]> {
 // Permanently erases every version of each key, and of everything under
 // `folder`. The bucket keeps versions, so a plain delete only hides a file -
 // this is for permanent deletion only. Call it after the rows are gone; like
-// deleteB2Objects it logs failures instead of throwing. A key whose versions
-// can't be listed is at least hidden.
+// deleteB2Objects it logs failures instead of throwing. A key that can't be
+// fully erased is at least left hidden.
 export async function eraseB2Objects(keys: string[], folder?: string): Promise<void> {
   // Keyed by version id, so a key that is also inside the folder is erased once.
   const doomed = new Map<string, ObjectVersion>()
@@ -146,11 +151,18 @@ export async function eraseB2Objects(keys: string[], folder?: string): Promise<v
   }
   if (folder) await collect(folder, () => true)
 
-  for (const version of Array.from(doomed.values())) {
-    await b2.send(new DeleteObjectCommand({ Bucket: B2_BUCKET, ...version })).catch((err) => {
+  // Data first, delete markers last: removing the marker of a key that still has
+  // data could make that file visible again.
+  const unerased = new Set<string>()
+  const ordered = Array.from(doomed.values()).sort((a, b) => Number(a.isDeleteMarker) - Number(b.isDeleteMarker))
+  for (const { Key, VersionId, isDeleteMarker } of ordered) {
+    if (isDeleteMarker && unerased.has(Key)) continue
+    await b2.send(new DeleteObjectCommand({ Bucket: B2_BUCKET, Key, VersionId })).catch((err) => {
       console.error('B2 version delete failed', (err as Error).name)
+      unerased.add(Key)
     })
   }
+  await deleteB2Objects(Array.from(unerased))
 }
 
 // Removes still-unposted attachments only (rows + B2 objects). Conditional on
