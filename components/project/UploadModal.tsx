@@ -8,11 +8,17 @@ import { invalidateStorageUsage } from '@/lib/useStorageUsage'
 import { Orb } from '@/components/ui/Orb'
 import { Button } from '@/components/ui/Button'
 import { IconButton } from '@/components/ui/IconButton'
-import { NO_CONNECTION_MESSAGE, UploadCancelledError, cancelUpload, uploadOriginal } from '@/lib/original-upload-client'
+import {
+  FILE_SAVED_PREFIX, NO_CONNECTION_MESSAGE, UploadCancelledError, cancelUpload, uploadOriginal,
+  type StartedUploadIds,
+} from '@/lib/original-upload-client'
 
 export const CANCEL_TOO_LATE_MESSAGE = "Too late to cancel — your file was saved. Delete the video if you don't want it."
 // For a page that doesn't show the saved video itself.
 export const CANCEL_TOO_LATE_IN_PROJECT_MESSAGE = "Too late to cancel — your file was saved in the project. Delete it if you don't want it."
+
+const FILE_SAVED_MESSAGE = `${FILE_SAVED_PREFIX} — no need to upload it again. Refresh the page to see it.`
+const CLEANUP_FAILED_MESSAGE = "Couldn't clean up the last upload. Check your connection and try again."
 
 interface UploadModalProps {
   projectId: string
@@ -42,8 +48,12 @@ export function UploadModal({ projectId, onClose, onUploaded, onCancelTooLate, l
   // answers, so a cancel during 'requesting' is finished by handleFile when
   // that response arrives.
   const abortRef = useRef<AbortController | null>(null)
-  const uploadInfoRef = useRef<{ assetId: string; uploadId: string; cancelToken: string } | null>(null)
+  const uploadInfoRef = useRef<StartedUploadIds | null>(null)
   const cancelledRef = useRef(false)
+  // A failed upload whose cleanup the server never confirmed. The next attempt
+  // cleans it up before starting, since a placeholder refuses a new upload
+  // until then. Only held while this window is open.
+  const uncleanedRef = useRef<StartedUploadIds | null>(null)
 
   const uploadInProgress = state === 'requesting' || state === 'uploading'
 
@@ -66,8 +76,8 @@ export function UploadModal({ projectId, onClose, onUploaded, onCancelTooLate, l
     // modal closes at once; cancelUpload swallows its own failures.
     const info = uploadInfoRef.current
     if (info) {
-      void cancelUpload(info).then((fileSaved) => {
-        if (!fileSaved) return
+      void cancelUpload(info).then((outcome) => {
+        if (outcome !== 'saved') return
         invalidateStorageUsage()
         onCancelTooLate()
       })
@@ -94,6 +104,19 @@ export function UploadModal({ projectId, onClose, onUploaded, onCancelTooLate, l
       // Checked before the request below creates the asset row, so starting
       // an upload while offline never leaves a row stuck in "processing".
       if (!navigator.onLine) throw new Error(NO_CONNECTION_MESSAGE)
+
+      if (uncleanedRef.current) {
+        const outcome = await cancelUpload(uncleanedRef.current)
+        if (outcome === 'failed') throw new Error(CLEANUP_FAILED_MESSAGE)
+        uncleanedRef.current = null
+        // Nothing new is started: uploading again would duplicate the video.
+        if (outcome === 'saved') {
+          invalidateStorageUsage()
+          if (cancelledRef.current) { onCancelTooLate(); return }
+          throw new Error(FILE_SAVED_MESSAGE)
+        }
+        if (cancelledRef.current) return
+      }
 
       // Ask our API to create the asset row and start the B2 upload. fetch() only rejects when the
       // request never got through, which would otherwise surface as a bare
@@ -165,13 +188,21 @@ export function UploadModal({ projectId, onClose, onUploaded, onCancelTooLate, l
       // safe even when the failure came from the final step.
       const info = uploadInfoRef.current
       uploadInfoRef.current = null
-      // Waited for, so "try again" is only offered once the server has let go
-      // of this upload: until then a placeholder refuses a new one.
+      let message = err instanceof Error ? err.message : 'Upload failed'
+      // Waited for, so "try again" is only offered once the cleanup has had its
+      // chance: a placeholder refuses a new upload until then.
       if (info) {
         setUploadStatus('Upload failed - cleaning up…')
-        await cancelUpload(info)
+        const outcome = await cancelUpload(info)
+        if (outcome === 'failed') uncleanedRef.current = info
+        if (outcome === 'saved') {
+          invalidateStorageUsage()
+          // Cancel was pressed while this was running: the window is gone.
+          if (cancelledRef.current) onCancelTooLate()
+          if (!message.startsWith(FILE_SAVED_PREFIX)) message = FILE_SAVED_MESSAGE
+        }
       }
-      setError(err instanceof Error ? err.message : 'Upload failed')
+      setError(message)
       setState('error')
     }
   }

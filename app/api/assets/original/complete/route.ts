@@ -13,6 +13,7 @@ import { migrationDb } from '@/lib/migrationDb'
 import { b2, B2_BUCKET } from '@/lib/b2'
 import { MIN_PART_SIZE } from '@/lib/raw-upload-token'
 import { UUID_RE } from '@/lib/comment-attachments'
+import { FILE_SAVED_PREFIX } from '@/lib/original-upload-client'
 import {
   authorizeOriginalUpload, ingestOriginal, retryIngest, toRowUploadId,
   type OriginalTokenPayload, type RetryResult,
@@ -94,11 +95,11 @@ export async function POST(req: NextRequest) {
     const result = await ingestOriginal(payload.assetId, payload.key)
     if (result === 'ingested') return NextResponse.json({ success: true })
     if (result === 'busy') {
-      return NextResponse.json({ error: 'Your file is saved, but processing has not started yet. Please check back in a few minutes.' }, { status: 409 })
+      return NextResponse.json({ error: `${FILE_SAVED_PREFIX}, but processing has not started yet. Please check back in a few minutes.` }, { status: 409 })
     }
     // Not a status the upload client retries: retrying is now the review
     // screen's limited Retry button.
-    return NextResponse.json({ error: 'Your file is saved, but processing failed. No need to upload it again: open the video in a few minutes and press Retry processing.' }, { status: 422 })
+    return NextResponse.json({ error: `${FILE_SAVED_PREFIX}, but processing failed. No need to upload it again: open the video in a few minutes and press Retry processing.` }, { status: 422 })
   } catch (err) {
     console.error('asset original complete failed', (err as Error).name)
     return NextResponse.json({ error: 'Could not finish the upload. Please try again.' }, { status: 502 })

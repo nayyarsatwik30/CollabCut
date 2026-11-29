@@ -17,6 +17,9 @@ class UploadHttpError extends Error {
 }
 
 export const NO_CONNECTION_MESSAGE = 'Upload failed: no internet connection. Check your connection and try again.'
+// How every message about a failure after the file was saved begins, including
+// the complete route's.
+export const FILE_SAVED_PREFIX = 'Your file is saved'
 const DROPPED_MESSAGE = 'Upload failed: the connection kept dropping. Check your connection and try again.'
 const STALLED_MESSAGE = 'Upload failed: the connection stopped sending data. Check your connection and try again.'
 
@@ -190,11 +193,20 @@ async function uploadPart(file: File, session: OriginalUploadSession, partNumber
   }
 }
 
-// Asks the server to undo an unfinished upload. Best effort: it is retried on a
-// timeout, dropped connection or server error (repeating it is safe), and never
-// throws. Resolves true only if the server answered that it was too late because
-// the file is already saved.
-export async function cancelUpload(info: { assetId: string; uploadId: string; cancelToken: string }): Promise<boolean> {
+// What it takes to cancel an upload the server has started.
+export interface StartedUploadIds {
+  assetId: string
+  uploadId: string
+  cancelToken: string
+}
+
+// 'cancelled': the server no longer holds the upload. 'saved': too late, the
+// file is already saved. 'failed': the cleanup could not be confirmed.
+export type CancelOutcome = 'cancelled' | 'saved' | 'failed'
+
+// Asks the server to undo an unfinished upload. It is retried on a timeout,
+// dropped connection or server error (repeating it is safe), and never throws.
+export async function cancelUpload(info: StartedUploadIds): Promise<CancelOutcome> {
   for (let attempt = 1; attempt <= CANCEL_ATTEMPTS; attempt++) {
     try {
       const res = await fetch(`/api/assets/${info.assetId}/cancel-upload`, {
@@ -204,14 +216,17 @@ export async function cancelUpload(info: { assetId: string; uploadId: string; ca
         body: JSON.stringify({ upload_id: info.uploadId, cancel_token: info.cancelToken }),
         signal: AbortSignal.timeout(CANCEL_TIMEOUT_MS),
       })
-      if (!isRetryable(res.status)) {
-        const data = await res.json().catch(() => ({})) as { file_saved?: unknown }
-        return data.file_saved === true
+      if (res.ok || res.status === 404) return 'cancelled'
+      if (res.status === 409) {
+        // Either the file is saved, or the row has already moved on from this upload.
+        const data = await res.json() as { file_saved?: unknown }
+        return data.file_saved === true ? 'saved' : 'cancelled'
       }
+      if (!isRetryable(res.status)) return 'failed'
     } catch { /* no reply: try again */ }
     if (attempt < CANCEL_ATTEMPTS) await sleep(3000 * attempt)
   }
-  return false
+  return 'failed'
 }
 
 // Uploads every part, then finalizes. Resolves only once the server confirmed
