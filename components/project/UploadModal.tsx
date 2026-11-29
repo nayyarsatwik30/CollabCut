@@ -152,7 +152,12 @@ export function UploadModal({ projectId, onClose, onUploaded, linkedAsset, cutTy
       // safe even when the failure came from the final step.
       const info = uploadInfoRef.current
       uploadInfoRef.current = null
-      if (info) void cancelUpload(info)
+      // Waited for, so "try again" is only offered once the server has let go
+      // of this upload: until then a placeholder refuses a new one.
+      if (info) {
+        setUploadStatus('Upload failed - cleaning up…')
+        await cancelUpload(info)
+      }
       setError(err instanceof Error ? err.message : 'Upload failed')
       setState('error')
     }
