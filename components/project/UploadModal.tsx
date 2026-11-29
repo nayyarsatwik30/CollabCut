@@ -11,6 +11,8 @@ import { IconButton } from '@/components/ui/IconButton'
 import { NO_CONNECTION_MESSAGE, UploadCancelledError, cancelUpload, uploadOriginal } from '@/lib/original-upload-client'
 
 export const CANCEL_TOO_LATE_MESSAGE = "Too late to cancel — your file was saved. Delete the video if you don't want it."
+// For a page that doesn't show the saved video itself.
+export const CANCEL_TOO_LATE_IN_PROJECT_MESSAGE = "Too late to cancel — your file was saved in the project. Delete it if you don't want it."
 
 interface UploadModalProps {
   projectId: string

@@ -8,7 +8,9 @@ import { TopBar } from '@/components/layout/TopBar'
 import { VideoPlayer, VideoPlayerHandle } from '@/components/review/VideoPlayer'
 import { CommentPanel } from '@/components/review/CommentPanel'
 import { ShareModal } from '@/components/review/ShareModal'
-import { CANCEL_TOO_LATE_MESSAGE, UploadModal } from '@/components/project/UploadModal'
+import {
+  CANCEL_TOO_LATE_IN_PROJECT_MESSAGE, CANCEL_TOO_LATE_MESSAGE, UploadModal,
+} from '@/components/project/UploadModal'
 import { StatusBadge, Avatar } from '@/components/ui/Badge'
 import { PriorityBadge } from '@/components/PriorityBadge'
 import { PriorityMenu } from '@/components/PriorityMenu'
@@ -936,7 +938,7 @@ export default function ReviewPage({ params }: { params: { id: string } }) {
             projectId={asset.project_id}
             cutType="custom"
             onClose={() => setShowUploadModal(false)}
-            onCancelTooLate={handleCancelTooLate}
+            onCancelTooLate={() => showToast(CANCEL_TOO_LATE_IN_PROJECT_MESSAGE, 'error')}
             onUploaded={() => {
               setShowUploadModal(false)
               showToast('New cut uploaded!', 'success')
