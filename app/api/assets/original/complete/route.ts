@@ -12,7 +12,9 @@ import { requireAuth } from '@/lib/api-auth'
 import { migrationDb } from '@/lib/migrationDb'
 import { b2, B2_BUCKET } from '@/lib/b2'
 import { MIN_PART_SIZE } from '@/lib/raw-upload-token'
-import { authorizeOriginalUpload, createMuxAssetFromOriginal, type OriginalTokenPayload } from '@/lib/asset-original'
+import {
+  authorizeOriginalUpload, createMuxAssetFromOriginal, toRowUploadId, type OriginalTokenPayload,
+} from '@/lib/asset-original'
 
 const UNFINISHED = "The upload didn't finish properly. Please try again."
 
@@ -154,14 +156,15 @@ async function storeOriginal(db: PoolClient, payload: OriginalTokenPayload): Pro
     return NextResponse.json({ error: UNFINISHED }, { status: 400 })
   }
 
-  // original_b2_key is only ever set from NULL: an existing original can
-  // never be overwritten, and a row that was cancelled meanwhile gets nothing.
+  // original_b2_key is only ever set from NULL, and only while the row still
+  // holds this upload id: an existing original can never be overwritten, and a
+  // row that a cancel claimed meanwhile gets nothing.
   const updated = await db.query(
     `UPDATE assets
      SET original_b2_key = $1, original_file_name = $2, original_content_type = $3
-     WHERE id = $4 AND original_b2_key IS NULL AND deleted_at IS NULL
+     WHERE id = $4 AND mux_upload_id = $5 AND original_b2_key IS NULL AND deleted_at IS NULL
      RETURNING id`,
-    [payload.key, payload.fileName, payload.contentType, payload.assetId]
+    [payload.key, payload.fileName, payload.contentType, payload.assetId, toRowUploadId(payload.uploadId)]
   )
   if (!updated.rows[0]) {
     await b2.send(new DeleteObjectCommand({ Bucket: B2_BUCKET, Key: payload.key, VersionId: head.VersionId })).catch(() => {})

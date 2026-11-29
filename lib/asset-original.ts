@@ -29,6 +29,10 @@ export const toRowUploadId = (b2UploadId: string) => `${B2_UPLOAD_ID_PREFIX}${b2
 export const fromRowUploadId = (rowUploadId: string) => rowUploadId.slice(B2_UPLOAD_ID_PREFIX.length)
 export const isB2RowUploadId = (value: unknown): value is string =>
   typeof value === 'string' && value.startsWith(B2_UPLOAD_ID_PREFIX)
+// What a row holds from the moment a cancel claims it until its cleanup is
+// done: complete no longer recognises the upload, and the row still counts as
+// taken, so no new upload can start while B2 is being cleared.
+export const toCancelledUploadId = (rowUploadId: string) => `cancelled:${rowUploadId}`
 
 export function originalKey(projectId: string, assetId: string, fileName: string): string {
   return `originals/${projectId}/${assetId}/${fileName}`
