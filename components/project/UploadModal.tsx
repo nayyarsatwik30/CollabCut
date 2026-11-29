@@ -10,10 +10,6 @@ import { Button } from '@/components/ui/Button'
 import { IconButton } from '@/components/ui/IconButton'
 import { NO_CONNECTION_MESSAGE, UploadCancelledError, cancelUpload, uploadOriginal } from '@/lib/original-upload-client'
 
-// Generous, because giving up on a request the server then finishes leaves an
-// asset row behind that nothing here knows how to cancel.
-const START_TIMEOUT_MS = 2 * 60_000
-
 interface UploadModalProps {
   projectId: string
   onClose: () => void
@@ -87,11 +83,13 @@ export function UploadModal({ projectId, onClose, onUploaded, linkedAsset, cutTy
       if (!navigator.onLine) throw new Error(NO_CONNECTION_MESSAGE)
 
       // Ask our API to create the asset row and start the B2 upload. fetch() only rejects when the
-      // request never got through or missed its deadline, which would otherwise
-      // surface as a bare "Failed to fetch". Not retried: every call creates a
-      // new asset row.
+      // request never got through, which would otherwise surface as a bare
+      // "Failed to fetch".
+      // Deliberately no timeout or retry, unlike the later requests: if we gave
+      // up and the server still finished, we would never get the ids needed to
+      // cancel that upload (a placeholder would then refuse every new one), and
+      // each call creates a new asset row.
       const res = await fetch('/api/assets/upload', {
-        signal: AbortSignal.timeout(START_TIMEOUT_MS),
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
