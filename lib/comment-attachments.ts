@@ -1,5 +1,5 @@
 import { createHmac, timingSafeEqual } from 'crypto'
-import { DeleteObjectCommand } from '@aws-sdk/client-s3'
+import { DeleteObjectCommand, ListObjectVersionsCommand } from '@aws-sdk/client-s3'
 import { migrationDb } from '@/lib/migrationDb'
 import { b2, B2_BUCKET } from '@/lib/b2'
 
@@ -95,6 +95,62 @@ export async function deleteB2Objects(keys: string[]): Promise<void> {
       }),
     ),
   )
+}
+
+interface ObjectVersion {
+  Key: string
+  VersionId: string
+}
+
+// Every stored version and delete marker of every object whose key starts with
+// `prefix`.
+async function listB2Versions(prefix: string): Promise<ObjectVersion[]> {
+  const versions: ObjectVersion[] = []
+  let keyMarker: string | undefined
+  let versionIdMarker: string | undefined
+  do {
+    const page = await b2.send(new ListObjectVersionsCommand({
+      Bucket: B2_BUCKET, Prefix: prefix, KeyMarker: keyMarker, VersionIdMarker: versionIdMarker,
+    }))
+    for (const { Key, VersionId } of [...(page.Versions ?? []), ...(page.DeleteMarkers ?? [])]) {
+      if (Key && VersionId) versions.push({ Key, VersionId })
+    }
+    keyMarker = page.IsTruncated ? page.NextKeyMarker : undefined
+    versionIdMarker = page.IsTruncated ? page.NextVersionIdMarker : undefined
+  } while (keyMarker)
+  return versions
+}
+
+// Permanently erases every version of each key, and of everything under
+// `folder`. The bucket keeps versions, so a plain delete only hides a file -
+// this is for permanent deletion only. Call it after the rows are gone; like
+// deleteB2Objects it logs failures instead of throwing. A key whose versions
+// can't be listed is at least hidden.
+export async function eraseB2Objects(keys: string[], folder?: string): Promise<void> {
+  // Keyed by version id, so a key that is also inside the folder is erased once.
+  const doomed = new Map<string, ObjectVersion>()
+  const collect = async (prefix: string, wanted: (key: string) => boolean): Promise<boolean> => {
+    try {
+      for (const version of await listB2Versions(prefix)) {
+        if (wanted(version.Key)) doomed.set(version.VersionId, version)
+      }
+      return true
+    } catch (err) {
+      console.error('B2 version listing failed', (err as Error).name)
+      return false
+    }
+  }
+
+  for (const key of keys) {
+    if (!(await collect(key, (found) => found === key))) await deleteB2Objects([key])
+  }
+  if (folder) await collect(folder, () => true)
+
+  for (const version of Array.from(doomed.values())) {
+    await b2.send(new DeleteObjectCommand({ Bucket: B2_BUCKET, ...version })).catch((err) => {
+      console.error('B2 version delete failed', (err as Error).name)
+    })
+  }
 }
 
 // Removes still-unposted attachments only (rows + B2 objects). Conditional on

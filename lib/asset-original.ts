@@ -35,8 +35,13 @@ export const isB2RowUploadId = (value: unknown): value is string =>
 // taken, so no new upload can start while B2 is being cleared.
 export const toCancelledUploadId = (rowUploadId: string) => `cancelled:${rowUploadId}`
 
+// Everything ever stored for one asset's original sits under this folder.
+export function originalFolder(projectId: string, assetId: string): string {
+  return `originals/${projectId}/${assetId}/`
+}
+
 export function originalKey(projectId: string, assetId: string, fileName: string): string {
-  return `originals/${projectId}/${assetId}/${fileName}`
+  return `${originalFolder(projectId, assetId)}${fileName}`
 }
 
 // A client-supplied file name as it appears in an object key and in the

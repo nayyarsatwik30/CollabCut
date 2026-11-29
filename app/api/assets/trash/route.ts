@@ -1,7 +1,19 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { migrationDb } from '@/lib/migrationDb'
 import { requireAuth, hasWorkspaceRole, isAssignedEditor } from '@/lib/api-auth'
-import { deleteB2Objects } from '@/lib/comment-attachments'
+import { eraseB2Objects } from '@/lib/comment-attachments'
+import {
+  abortOriginalUpload, fromRowUploadId, isB2RowUploadId, originalFolder, originalKey,
+} from '@/lib/asset-original'
+
+// What permanent deletion reads from a row before removing it.
+interface PurgedAsset {
+  id: string
+  project_id: string
+  mux_upload_id: string | null
+  original_b2_key: string | null
+  original_file_name: string | null
+}
 
 export async function GET(req: NextRequest) {
   const auth = await requireAuth(req)
@@ -118,12 +130,15 @@ export async function DELETE(req: NextRequest) {
   // foreign key, so it serializes with this), collect the files, delete them
   // and the asset, commit - then remove the B2 objects best-effort.
   let attachmentKeys: string[] = []
-  let originalKey: string | null = null
+  let purged: PurgedAsset | undefined
   const client = await migrationDb.connect()
   try {
     await client.query('BEGIN')
-    const locked = await client.query(`SELECT original_b2_key FROM assets WHERE id = $1 FOR UPDATE`, [asset_id])
-    originalKey = locked.rows[0]?.original_b2_key ?? null
+    const locked = await client.query<PurgedAsset>(
+      `SELECT id, project_id, mux_upload_id, original_b2_key, original_file_name FROM assets WHERE id = $1 FOR UPDATE`,
+      [asset_id]
+    )
+    purged = locked.rows[0]
     const hasTable = (await client.query(`SELECT to_regclass('public.comment_attachments') AS t`)).rows[0].t
     if (hasTable) {
       const attachments = await client.query(
@@ -140,12 +155,24 @@ export async function DELETE(req: NextRequest) {
     await client.query('COMMIT')
   } catch (err) {
     await client.query('ROLLBACK').catch(() => {})
-    return NextResponse.json({ error: (err as Error).message }, { status: 500 })
+    console.error('asset permanent delete failed', (err as Error).name)
+    return NextResponse.json({ error: 'Could not delete this video. Please try again.' }, { status: 500 })
   } finally {
     client.release()
   }
-  // The uploaded original goes with the asset; like the attachments, a failed
-  // B2 delete is logged but never undoes the (already committed) DB delete.
-  await deleteB2Objects(originalKey ? [...attachmentKeys, originalKey] : attachmentKeys)
+  // The uploaded original goes with the asset. This is the one permanent
+  // delete, so every stored version of it and of the attachments is erased; a
+  // B2 failure is logged but never undoes the (already committed) DB delete.
+  if (purged) {
+    // An upload still in progress leaves parts rather than a file.
+    if (!purged.original_b2_key && isB2RowUploadId(purged.mux_upload_id)) {
+      const key = originalKey(purged.project_id, purged.id, purged.original_file_name ?? '')
+      await abortOriginalUpload(key, fromRowUploadId(purged.mux_upload_id))
+    }
+    await eraseB2Objects(
+      purged.original_b2_key ? [...attachmentKeys, purged.original_b2_key] : attachmentKeys,
+      originalFolder(purged.project_id, purged.id),
+    )
+  }
   return NextResponse.json({ success: true })
 }
