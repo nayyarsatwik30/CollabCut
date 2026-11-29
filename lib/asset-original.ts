@@ -259,17 +259,21 @@ async function findMuxAssets(assetId: string): Promise<MuxAsset[]> {
 }
 
 // Records the row's Mux asset unless it already has one, in a single statement.
-// Recording one on an empty row also lifts an earlier run's failure marker (the
-// asset it lost track of turned up). Returns the id the row holds afterwards, or
-// null if there is no such row.
-async function keepMuxAsset(assetId: string, muxAssetId: string): Promise<string | null> {
+// Recording one on an empty row also makes the failure marker match it: set if
+// Mux reports it errored, otherwise lifted (an asset an earlier run lost track
+// of turned up). A row that has an asset keeps its marker. Returns the id the
+// row holds afterwards, or null if there is no such row.
+async function keepMuxAsset(assetId: string, muxAssetId: string, errored: boolean): Promise<string | null> {
   const result = await migrationDb.query(
     `UPDATE assets
      SET mux_asset_id = COALESCE(mux_asset_id, $1),
-         mux_ingest_failed_at = CASE WHEN mux_asset_id IS NULL THEN NULL ELSE mux_ingest_failed_at END
+         mux_ingest_failed_at = CASE
+           WHEN mux_asset_id IS NOT NULL THEN mux_ingest_failed_at
+           WHEN $3::boolean THEN now()
+         END
      WHERE id = $2 AND original_b2_key IS NOT NULL
      RETURNING mux_asset_id`,
-    [muxAssetId, assetId]
+    [muxAssetId, assetId, errored]
   )
   return result.rows[0]?.mux_asset_id ?? null
 }
@@ -310,18 +314,21 @@ export async function markMuxAssetReady(ready: {
   }
 }
 
-async function adoptMuxAsset(assetId: string, muxAsset: MuxAsset): Promise<void> {
+// Returns the id the row holds afterwards, as keepMuxAsset does.
+async function adoptMuxAsset(assetId: string, muxAsset: MuxAsset): Promise<string | null> {
+  const held = await keepMuxAsset(assetId, muxAsset.id, muxAsset.status === 'errored')
   // Another asset already recorded, or the row was permanently deleted while
   // Mux was working: this one must not stay behind.
-  if ((await keepMuxAsset(assetId, muxAsset.id)) !== muxAsset.id) {
+  if (held !== muxAsset.id) {
     await deleteMuxAsset(muxAsset.id)
-    return
+    return held
   }
   // An asset found by searching may have become ready before it was recorded.
   const playbackId = muxAsset.playback_ids?.[0]?.id
   if (muxAsset.status === 'ready' && playbackId) {
     await markMuxAssetReady({ muxAssetId: muxAsset.id, uploadId: null, playbackId, durationSec: muxAsset.duration ?? null })
   }
+  return held
 }
 
 // Gives Mux a presigned B2 URL to pull the original from. Settings are
@@ -335,19 +342,24 @@ async function createMuxAssetOnce(assetId: string, key: string): Promise<void> {
   for (let attempt = 1; ; attempt++) {
     // Look first: an earlier create whose reply was lost may have succeeded.
     const existing = await findMuxAssets(assetId)
-    const usable = existing.find((muxAsset) => muxAsset.status !== 'errored')
-    for (const extra of existing) {
-      if (extra !== usable) await deleteMuxAsset(extra.id)
-    }
-    // On a retry the row still names the failed asset, now deleted. Cleared
-    // before anything new exists, so no event about the new one is mistaken
-    // for a duplicate and no failure it reports is overwritten.
+    const errored = existing.filter((muxAsset) => muxAsset.status === 'errored').map((muxAsset) => muxAsset.id)
+    for (const id of errored) await deleteMuxAsset(id)
+    // A late event may have recorded one of those. Only these ids are cleared,
+    // so a failure recorded about any other asset since the search stays.
     await migrationDb.query(
       `UPDATE assets SET mux_asset_id = NULL, mux_ingest_failed_at = NULL
-       WHERE id = $1 AND mux_playback_id IS NULL`,
-      [assetId]
+       WHERE id = $1 AND mux_asset_id = ANY($2) AND mux_playback_id IS NULL`,
+      [assetId, errored]
     )
-    if (usable) return adoptMuxAsset(assetId, usable)
+    const [usable, ...extras] = existing.filter((muxAsset) => muxAsset.status !== 'errored')
+    if (usable) {
+      // An event can have recorded one of the extras first: that one is spared.
+      const held = await adoptMuxAsset(assetId, usable)
+      for (const extra of extras) {
+        if (extra.id !== held) await deleteMuxAsset(extra.id)
+      }
+      return
+    }
 
     try {
       const created = await video.assets.create(
@@ -360,7 +372,8 @@ async function createMuxAssetOnce(assetId: string, key: string): Promise<void> {
         },
         MUX_CREATE_REQUEST,
       )
-      return await adoptMuxAsset(assetId, created)
+      await adoptMuxAsset(assetId, created)
+      return
     } catch (err) {
       // Only a rate limit proves nothing was created. After any other failure
       // the request may have reached Mux, so there is no second create in this
@@ -413,10 +426,13 @@ export async function ingestOriginal(assetId: string, key: string): Promise<Inge
 // Ingests a failed asset's stored original again, on a person's request. The
 // caller must already be authorized for the asset. One statement checks the
 // failure, the retry limit and the cooldown and takes the claim, so repeated
-// clicks can't start more than one run.
+// clicks can't start more than one run. It also takes the failed Mux asset off
+// the row, so its replacement can be recorded as soon as Mux reports it.
 export async function retryIngest(assetId: string): Promise<RetryResult> {
   const claim = await migrationDb.query(
-    `UPDATE assets SET mux_ingest_claimed_at = now(), mux_ingest_retries = mux_ingest_retries + 1
+    `UPDATE assets
+     SET mux_ingest_claimed_at = now(), mux_ingest_retries = mux_ingest_retries + 1,
+         mux_asset_id = NULL, mux_ingest_failed_at = NULL
      WHERE id = $1 AND deleted_at IS NULL AND original_b2_key IS NOT NULL AND ${INGEST_FAILED_SQL}
        AND mux_ingest_retries < $2
        AND (mux_ingest_claimed_at IS NULL OR mux_ingest_claimed_at < now() - make_interval(mins => $3))
@@ -453,18 +469,19 @@ export async function reconcileOriginalMuxAsset(assetId: string, muxAssetId: str
   // No such row: leave the Mux asset alone, it may belong to another database.
   if (!row || row.mux_asset_id === muxAssetId) return true
 
+  let errored = false
   if (!row.mux_asset_id) {
     // A late event can describe an asset that has since been deleted;
     // recording that one would shut out the real asset.
     try {
-      await video.assets.retrieve(muxAssetId, MUX_REQUEST)
+      errored = (await video.assets.retrieve(muxAssetId, MUX_REQUEST)).status === 'errored'
     } catch (err) {
       if (err instanceof NotFoundError) return false
       throw err
     }
   }
 
-  const kept = await keepMuxAsset(assetId, muxAssetId)
+  const kept = await keepMuxAsset(assetId, muxAssetId, errored)
   if (kept === null || kept === muxAssetId) return true
   await deleteMuxAsset(muxAssetId)
   return false
