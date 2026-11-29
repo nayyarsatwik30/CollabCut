@@ -37,7 +37,15 @@ export const isB2RowUploadId = (value: unknown): value is string =>
 // What a row holds from the moment a cancel claims it until its cleanup is
 // done: complete no longer recognises the upload, and the row still counts as
 // taken, so no new upload can start while B2 is being cleared.
-export const toCancelledUploadId = (rowUploadId: string) => `cancelled:${rowUploadId}`
+const CANCELLED_PREFIX = 'cancelled:'
+export const toCancelledUploadId = (rowUploadId: string) => `${CANCELLED_PREFIX}${rowUploadId}`
+
+// The B2 multipart upload a row's marker stands for, whether or not a cancel
+// has claimed the row. Null for a row with any other kind of upload, or none.
+export function pendingB2UploadId(marker: string | null): string | null {
+  const rowUploadId = marker?.startsWith(CANCELLED_PREFIX) ? marker.slice(CANCELLED_PREFIX.length) : marker
+  return isB2RowUploadId(rowUploadId) ? fromRowUploadId(rowUploadId) : null
+}
 
 // Everything ever stored for one asset's original sits under this folder.
 export function originalFolder(projectId: string, assetId: string): string {

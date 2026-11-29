@@ -2,9 +2,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import { migrationDb } from '@/lib/migrationDb'
 import { requireAuth, hasWorkspaceRole, isAssignedEditor } from '@/lib/api-auth'
 import { eraseB2Objects } from '@/lib/comment-attachments'
-import {
-  abortOriginalUpload, fromRowUploadId, isB2RowUploadId, originalFolder, originalKey,
-} from '@/lib/asset-original'
+import { abortOriginalUpload, originalFolder, originalKey, pendingB2UploadId } from '@/lib/asset-original'
 
 // What permanent deletion reads from a row before removing it.
 interface PurgedAsset {
@@ -164,10 +162,12 @@ export async function DELETE(req: NextRequest) {
   // delete, so every stored version of it and of the attachments is erased; a
   // B2 failure is logged but never undoes the (already committed) DB delete.
   if (purged) {
-    // An upload still in progress leaves parts rather than a file.
-    if (!purged.original_b2_key && isB2RowUploadId(purged.mux_upload_id)) {
+    // An unfinished upload (still running, or one whose cancel could not abort
+    // it) leaves parts rather than a file.
+    const unfinished = purged.original_b2_key ? null : pendingB2UploadId(purged.mux_upload_id)
+    if (unfinished) {
       const key = originalKey(purged.project_id, purged.id, purged.original_file_name ?? '')
-      await abortOriginalUpload(key, fromRowUploadId(purged.mux_upload_id))
+      await abortOriginalUpload(key, unfinished)
     }
     await eraseB2Objects(
       purged.original_b2_key ? [...attachmentKeys, purged.original_b2_key] : attachmentKeys,
