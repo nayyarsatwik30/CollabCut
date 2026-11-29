@@ -30,6 +30,9 @@ interface Asset {
   status: string
   mux_playback_id: string | null
   mux_upload_id: string | null
+  // Sent only while the video has a file but no stream yet.
+  processing_failed?: boolean
+  can_retry?: boolean
   project_id: string
   project_name?: string | null
   is_complete?: boolean
@@ -77,6 +80,9 @@ interface Comment {
 const SHOW_ANNOTATE_TOOLBAR = false
 const SHOW_DRAW_TOOL = false
 
+// Longer than the server's own Mux calls can normally take.
+const RETRY_PROCESSING_TIMEOUT_MS = 3 * 60_000
+
 export default function ReviewPage({ params }: { params: { id: string } }) {
   const router = useRouter()
   const { session, ready } = useSessionGuard()
@@ -98,6 +104,7 @@ export default function ReviewPage({ params }: { params: { id: string } }) {
   const [sideTab, setSideTab] = useState<SideTab>('notes')
   const [shareOpen, setShareOpen] = useState(false)
   const [togglingComplete, setTogglingComplete] = useState(false)
+  const [retryingProcessing, setRetryingProcessing] = useState(false)
   const [drawTool, setDrawTool] = useState<AnnotationTool>(null)
   const [hasAnnotations, setHasAnnotations] = useState(false)
 
@@ -392,6 +399,30 @@ export default function ReviewPage({ params }: { params: { id: string } }) {
     }
   }
 
+  // Has Mux ingest the saved original again. The server limits how often.
+  const handleRetryProcessing = async () => {
+    if (!asset || retryingProcessing) return
+    const assetId = asset.id
+    setRetryingProcessing(true)
+    try {
+      const res = await fetch('/api/assets/original/complete', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ assetId }),
+        signal: AbortSignal.timeout(RETRY_PROCESSING_TIMEOUT_MS),
+      })
+      if (res.ok) {
+        setAsset((prev) => (prev?.id === assetId ? { ...prev, processing_failed: false } : prev))
+      } else {
+        const data: { error?: string } = await res.json().catch(() => ({}))
+        showToast(data.error ?? 'Could not retry processing', 'error')
+      }
+    } catch {
+      showToast('Could not retry processing. Check your connection.', 'error')
+    }
+    setRetryingProcessing(false)
+  }
+
   const DRAW_TOOLS: { key: AnnotationTool; icon: React.ElementType; label: string }[] = [
     { key: 'line', icon: Minus, label: 'Line' },
     { key: 'rect', icon: Square, label: 'Rectangle' },
@@ -660,6 +691,20 @@ export default function ReviewPage({ params }: { params: { id: string } }) {
                 >
                   <UploadIcon size={13} /> Upload cut
                 </Button>
+              </div>
+            </div>
+          ) : awaitingStream && asset.processing_failed ? (
+            <div className="flex-1 flex items-center justify-center">
+              <div className="text-center">
+                <p className="text-white text-[13px] font-medium mb-1">Processing failed</p>
+                <p className="text-white/50 text-[11px] mb-4">
+                  {asset.can_retry ? 'Your file is saved. Retry without uploading it again.' : 'Please upload this video again.'}
+                </p>
+                {asset.can_retry && (
+                  <Button onClick={handleRetryProcessing} disabled={retryingProcessing} size="sm" className="mx-auto">
+                    {retryingProcessing ? 'Retrying…' : 'Retry processing'}
+                  </Button>
+                )}
               </div>
             </div>
           ) : awaitingStream ? (

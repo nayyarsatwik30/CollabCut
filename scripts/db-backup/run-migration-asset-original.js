@@ -11,7 +11,10 @@ const { Client } = require('pg');
 
 const REPO = path.resolve(__dirname, '..', '..');
 const NEEDED = ['DATABASE_HOST', 'DATABASE_PORT', 'DATABASE_NAME', 'DATABASE_USER', 'DATABASE_PASSWORD'];
-const COLUMNS = ['original_b2_key', 'original_file_name', 'original_content_type', 'mux_ingest_claimed_at'];
+const COLUMNS = [
+  'original_b2_key', 'original_file_name', 'original_content_type',
+  'mux_ingest_claimed_at', 'mux_ingest_failed_at', 'mux_ingest_retries',
+];
 
 function fail(msg) {
   let s = String(msg);

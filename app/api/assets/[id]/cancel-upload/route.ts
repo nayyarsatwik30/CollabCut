@@ -88,7 +88,8 @@ export async function POST(req: NextRequest, { params }: { params: { id: string 
     // Back to a pending placeholder - the row and its brief stay untouched.
     await migrationDb.query(
       `UPDATE assets SET status = 'processing', pipeline_status = 'idea', mux_upload_id = NULL, size_bytes = 0,
-           original_file_name = NULL, original_content_type = NULL WHERE id = $1 AND mux_upload_id = $2`,
+           original_file_name = NULL, original_content_type = NULL, mux_ingest_failed_at = NULL
+       WHERE id = $1 AND mux_upload_id = $2`,
       [params.id, cancelledId]
     )
   } else {

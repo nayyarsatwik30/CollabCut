@@ -89,6 +89,8 @@ CREATE TABLE assets (
   original_file_name text,
   original_content_type text,
   mux_ingest_claimed_at timestamptz,
+  mux_ingest_failed_at timestamptz,
+  mux_ingest_retries integer NOT NULL DEFAULT 0,
   mux_ready_at timestamptz,
   created_at timestamptz DEFAULT now(),
   deleted_at timestamptz,

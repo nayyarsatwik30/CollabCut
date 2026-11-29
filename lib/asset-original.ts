@@ -204,9 +204,20 @@ export async function abortOriginalUpload(key: string, b2UploadId: string): Prom
 
 const MUX_INGEST_URL_TTL_SECONDS = 2 * 60 * 60
 const MUX_CREATE_ATTEMPTS = 3
-// How long one ingest run holds a row. Longer than a run normally lasts, and
-// long enough for a create whose reply was lost to show up in Mux.
+// How long one ingest run holds a row, and so the wait between retries. Longer
+// than a run normally lasts, and long enough for a create whose reply was lost
+// to show up in Mux.
 const INGEST_LEASE_MINUTES = 5
+// Retries a person can ask for, per asset.
+const MAX_INGEST_RETRIES = 5
+
+// A stored original that is not playable and won't become so on its own: Mux
+// or an ingest run reported a failure, or a run died before Mux had the asset.
+const INGEST_FAILED_SQL = `(mux_playback_id IS NULL AND (
+  mux_ingest_failed_at IS NOT NULL
+  OR (original_b2_key IS NOT NULL AND mux_asset_id IS NULL
+      AND COALESCE(mux_ingest_claimed_at, created_at) < now() - interval '${INGEST_LEASE_MINUTES} minutes')
+))`
 const MUX_REQUEST = { timeout: 30_000, maxRetries: 1 }
 // No automatic re-send: a second POST could create a second asset.
 const MUX_CREATE_REQUEST = { timeout: 60_000, maxRetries: 0 }
@@ -258,7 +269,7 @@ export async function markMuxAssetReady(ready: {
     `UPDATE assets
      SET mux_asset_id = $1,
          duration_sec = $2
-         ${playbackId ? ", mux_playback_id = $4, status = 'in_review'" : ''}
+         ${playbackId ? ", mux_playback_id = $4, status = 'in_review', mux_ingest_failed_at = NULL" : ''}
      WHERE mux_asset_id = $1 OR mux_upload_id = $3
      RETURNING id, project_id`,
     playbackId ? [muxAssetId, durationSec, uploadId, playbackId] : [muxAssetId, durationSec, uploadId]
@@ -308,6 +319,14 @@ async function createMuxAssetOnce(assetId: string, key: string): Promise<void> {
     for (const extra of existing) {
       if (extra !== usable) await deleteMuxAsset(extra.id)
     }
+    // On a retry the row still names the failed asset, now deleted. Cleared
+    // before anything new exists, so no event about the new one is mistaken
+    // for a duplicate and no failure it reports is overwritten.
+    await migrationDb.query(
+      `UPDATE assets SET mux_asset_id = NULL, mux_ingest_failed_at = NULL
+       WHERE id = $1 AND mux_playback_id IS NULL`,
+      [assetId]
+    )
     if (usable) return adoptMuxAsset(assetId, usable)
 
     try {
@@ -333,27 +352,73 @@ async function createMuxAssetOnce(assetId: string, key: string): Promise<void> {
 }
 
 export type IngestResult = 'ingested' | 'busy' | 'failed'
+export type RetryResult = 'ingested' | 'failed' | 'not_failed' | 'cooling_down' | 'limit_reached'
 
-// Has Mux ingest a stored original, at most one caller at a time.
-export async function ingestOriginal(assetId: string, key: string): Promise<IngestResult> {
-  const claim = await migrationDb.query(
-    `UPDATE assets SET mux_ingest_claimed_at = now()
-     WHERE id = $1 AND deleted_at IS NULL AND original_b2_key IS NOT NULL AND mux_asset_id IS NULL
-       AND (mux_ingest_claimed_at IS NULL OR mux_ingest_claimed_at < now() - make_interval(mins => $2))
-     RETURNING id`,
-    [assetId, INGEST_LEASE_MINUTES]
-  )
-  if (!claim.rows[0]) {
-    const row = await migrationDb.query(`SELECT mux_asset_id FROM assets WHERE id = $1`, [assetId])
-    return row.rows[0]?.mux_asset_id ? 'ingested' : 'busy'
-  }
+async function runClaimedIngest(assetId: string, key: string): Promise<'ingested' | 'failed'> {
   try {
     await createMuxAssetOnce(assetId, key)
     return 'ingested'
   } catch (err) {
     console.error('asset original mux ingest failed', (err as Error).name)
+    // If this write fails too, the lapsed claim marks the row as failed.
+    await migrationDb
+      .query(`UPDATE assets SET mux_ingest_failed_at = now() WHERE id = $1 AND mux_asset_id IS NULL`, [assetId])
+      .catch((dbErr) => console.error('asset original failure not recorded', (dbErr as Error).name))
     return 'failed'
   }
+}
+
+// The first ingest, right after the upload, at most one caller at a time. A row
+// that has failed is left for retryIngest, which is limited.
+export async function ingestOriginal(assetId: string, key: string): Promise<IngestResult> {
+  const claim = await migrationDb.query(
+    `UPDATE assets SET mux_ingest_claimed_at = now()
+     WHERE id = $1 AND deleted_at IS NULL AND original_b2_key IS NOT NULL AND mux_asset_id IS NULL
+       AND mux_ingest_failed_at IS NULL
+       AND (mux_ingest_claimed_at IS NULL OR mux_ingest_claimed_at < now() - make_interval(mins => $2))
+     RETURNING id`,
+    [assetId, INGEST_LEASE_MINUTES]
+  )
+  if (claim.rows[0]) return runClaimedIngest(assetId, key)
+
+  const result = await migrationDb.query(
+    `SELECT mux_asset_id, mux_ingest_failed_at FROM assets WHERE id = $1`,
+    [assetId]
+  )
+  const row = result.rows[0]
+  if (row?.mux_ingest_failed_at) return 'failed'
+  return row?.mux_asset_id ? 'ingested' : 'busy'
+}
+
+// Ingests a failed asset's stored original again, on a person's request. The
+// caller must already be authorized for the asset. One statement checks the
+// failure, the retry limit and the cooldown and takes the claim, so repeated
+// clicks can't start more than one run.
+export async function retryIngest(assetId: string): Promise<RetryResult> {
+  const claim = await migrationDb.query(
+    `UPDATE assets SET mux_ingest_claimed_at = now(), mux_ingest_retries = mux_ingest_retries + 1
+     WHERE id = $1 AND deleted_at IS NULL AND original_b2_key IS NOT NULL AND ${INGEST_FAILED_SQL}
+       AND mux_ingest_retries < $2
+       AND (mux_ingest_claimed_at IS NULL OR mux_ingest_claimed_at < now() - make_interval(mins => $3))
+     RETURNING original_b2_key`,
+    [assetId, MAX_INGEST_RETRIES, INGEST_LEASE_MINUTES]
+  )
+  if (claim.rows[0]) return runClaimedIngest(assetId, claim.rows[0].original_b2_key)
+
+  const status = await ingestStatus(assetId)
+  if (!status.processing_failed) return 'not_failed'
+  return status.can_retry ? 'cooling_down' : 'limit_reached'
+}
+
+// What the review screen shows for a video that isn't playable yet.
+export async function ingestStatus(assetId: string): Promise<{ processing_failed: boolean; can_retry: boolean }> {
+  const result = await migrationDb.query(
+    `SELECT ${INGEST_FAILED_SQL} AS processing_failed,
+            (original_b2_key IS NOT NULL AND mux_ingest_retries < $2) AS can_retry
+     FROM assets WHERE id = $1`,
+    [assetId, MAX_INGEST_RETRIES]
+  )
+  return result.rows[0] ?? { processing_failed: false, can_retry: false }
 }
 
 // For webhook events about an asset created from an original. Returns false when

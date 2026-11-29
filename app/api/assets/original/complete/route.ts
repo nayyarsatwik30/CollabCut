@@ -8,12 +8,14 @@ import {
   type Part,
 } from '@aws-sdk/client-s3'
 import type { PoolClient } from 'pg'
-import { requireAuth } from '@/lib/api-auth'
+import { canAccessAsset, projectMembership, requireAuth } from '@/lib/api-auth'
 import { migrationDb } from '@/lib/migrationDb'
 import { b2, B2_BUCKET } from '@/lib/b2'
 import { MIN_PART_SIZE } from '@/lib/raw-upload-token'
+import { UUID_RE } from '@/lib/comment-attachments'
 import {
-  authorizeOriginalUpload, ingestOriginal, toRowUploadId, type OriginalTokenPayload,
+  authorizeOriginalUpload, ingestOriginal, retryIngest, toRowUploadId,
+  type OriginalTokenPayload, type RetryResult,
 } from '@/lib/asset-original'
 
 const UNFINISHED = "The upload didn't finish properly. Please try again."
@@ -29,14 +31,54 @@ async function listAllParts(key: string, uploadId: string): Promise<Part[]> {
   return parts.sort((a, b) => (a.PartNumber ?? 0) - (b.PartNumber ?? 0))
 }
 
-// Finishes the original's B2 upload, then has Mux ingest it. Safe to call any
-// number of times: every step is skipped once its result is recorded, and only
-// the caller that claims the row may create its Mux asset.
+const RETRY_FAILURES: Record<Exclude<RetryResult, 'ingested'>, { status: number; error: string }> = {
+  failed: { status: 502, error: 'Processing could not start. Please try again in a few minutes.' },
+  not_failed: { status: 409, error: "This video doesn't need a retry." },
+  cooling_down: { status: 429, error: 'Please wait a few minutes before trying again.' },
+  limit_reached: { status: 429, error: "This video can't be retried again. Please upload it again." },
+}
+
+// Retry from the stored original, long after the upload token is gone: the
+// signed-in caller must be an admin or an editor of this video, and still a
+// member of its project.
+async function retryProcessing(assetId: unknown, userId: string): Promise<NextResponse> {
+  const notFound = NextResponse.json({ error: 'Not found' }, { status: 404 })
+  if (typeof assetId !== 'string' || !UUID_RE.test(assetId)) return notFound
+  try {
+    const result = await migrationDb.query(
+      `SELECT project_id FROM assets WHERE id = $1 AND deleted_at IS NULL`,
+      [assetId]
+    )
+    const asset = result.rows[0]
+    if (!asset) return notFound
+
+    const membership = await projectMembership(asset.project_id, userId)
+    if (membership === 'missing') return notFound
+    if (membership === 'not_member' || !(await canAccessAsset(userId, assetId))) {
+      return NextResponse.json({ error: 'Not authorized to retry this video' }, { status: 403 })
+    }
+
+    const outcome = await retryIngest(assetId)
+    if (outcome === 'ingested') return NextResponse.json({ success: true })
+    const { status, error } = RETRY_FAILURES[outcome]
+    return NextResponse.json({ error }, { status })
+  } catch (err) {
+    console.error('asset original retry failed', (err as Error).name)
+    return NextResponse.json({ error: 'Could not retry processing. Please try again.' }, { status: 502 })
+  }
+}
+
+// With { uploadToken }: finishes the original's B2 upload, then has Mux ingest
+// it. Safe to call any number of times: every step is skipped once its result
+// is recorded, and only the caller that claims the row may create its Mux
+// asset. With { assetId }: retries a failed ingest, without any upload.
 export async function POST(req: NextRequest) {
   const auth = await requireAuth(req)
   if ('error' in auth) return auth.error
 
   const body = await req.json().catch(() => null)
+  if (body?.assetId !== undefined) return retryProcessing(body.assetId, auth.user.id)
+
   const gate = await authorizeOriginalUpload(body?.uploadToken, auth.user.id)
   if ('error' in gate) return gate.error
   const { payload } = gate
@@ -52,7 +94,9 @@ export async function POST(req: NextRequest) {
     if (result === 'busy') {
       return NextResponse.json({ error: 'Your file is saved, but processing has not started yet. Please check back in a few minutes.' }, { status: 409 })
     }
-    return NextResponse.json({ error: 'Your file is saved, but processing could not start. Please try again in a few minutes.' }, { status: 502 })
+    // Not a status the upload client retries: retrying is now the review
+    // screen's limited Retry button.
+    return NextResponse.json({ error: 'Your file is saved, but processing failed. No need to upload it again: open the video in a few minutes and press Retry processing.' }, { status: 422 })
   } catch (err) {
     console.error('asset original complete failed', (err as Error).name)
     return NextResponse.json({ error: 'Could not finish the upload. Please try again.' }, { status: 502 })

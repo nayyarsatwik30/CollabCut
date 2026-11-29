@@ -56,7 +56,8 @@ export async function POST(req: NextRequest) {
 
   if (type === 'video.asset.errored') {
     await migrationDb.query(
-      `UPDATE assets SET status = 'processing' WHERE mux_asset_id = $1 OR mux_upload_id = $2`,
+      `UPDATE assets SET status = 'processing', mux_ingest_failed_at = now()
+       WHERE mux_asset_id = $1 OR mux_upload_id = $2`,
       [data.id, data.upload_id ?? null]
     )
   }
