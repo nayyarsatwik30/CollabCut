@@ -251,10 +251,14 @@ async function findMuxAssets(assetId: string): Promise<MuxAsset[]> {
 }
 
 // Records the row's Mux asset unless it already has one, in a single statement.
-// Returns the id the row holds afterwards, or null if there is no such row.
+// Recording one on an empty row also lifts an earlier run's failure marker (the
+// asset it lost track of turned up). Returns the id the row holds afterwards, or
+// null if there is no such row.
 async function keepMuxAsset(assetId: string, muxAssetId: string): Promise<string | null> {
   const result = await migrationDb.query(
-    `UPDATE assets SET mux_asset_id = COALESCE(mux_asset_id, $1)
+    `UPDATE assets
+     SET mux_asset_id = COALESCE(mux_asset_id, $1),
+         mux_ingest_failed_at = CASE WHEN mux_asset_id IS NULL THEN NULL ELSE mux_ingest_failed_at END
      WHERE id = $2 AND original_b2_key IS NOT NULL
      RETURNING mux_asset_id`,
     [muxAssetId, assetId]

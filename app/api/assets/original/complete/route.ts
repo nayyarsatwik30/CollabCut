@@ -45,8 +45,10 @@ async function retryProcessing(assetId: unknown, userId: string): Promise<NextRe
   const notFound = NextResponse.json({ error: 'Not found' }, { status: 404 })
   if (typeof assetId !== 'string' || !UUID_RE.test(assetId)) return notFound
   try {
+    // The id is read back so it is spelled as the database spells it: Mux's
+    // passthrough is matched against it as plain text.
     const result = await migrationDb.query(
-      `SELECT project_id FROM assets WHERE id = $1 AND deleted_at IS NULL`,
+      `SELECT id, project_id FROM assets WHERE id = $1 AND deleted_at IS NULL`,
       [assetId]
     )
     const asset = result.rows[0]
@@ -58,7 +60,7 @@ async function retryProcessing(assetId: unknown, userId: string): Promise<NextRe
       return NextResponse.json({ error: 'Not authorized to retry this video' }, { status: 403 })
     }
 
-    const outcome = await retryIngest(assetId)
+    const outcome = await retryIngest(asset.id)
     if (outcome === 'ingested') return NextResponse.json({ success: true })
     const { status, error } = RETRY_FAILURES[outcome]
     return NextResponse.json({ error }, { status })
