@@ -370,9 +370,11 @@ export default function ProjectPage({ params }: { params: { id: string } }) {
 
   loadDataRef.current = loadData
 
+  // Runs whenever the server answers, so it reloads through the ref: whatever
+  // project is open by then.
   const handleCancelTooLate = () => {
     showToast(CANCEL_TOO_LATE_MESSAGE, 'error')
-    loadData()
+    loadDataRef.current()
   }
 
   const handleDeleteAsset = async (e: React.MouseEvent, id: string) => {

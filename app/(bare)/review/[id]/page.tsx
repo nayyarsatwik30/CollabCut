@@ -158,11 +158,6 @@ export default function ReviewPage({ params }: { params: { id: string } }) {
     setLoading(false)
   }
 
-  const handleCancelTooLate = () => {
-    showToast(CANCEL_TOO_LATE_MESSAGE, 'error')
-    loadData()
-  }
-
   // Mux can take a little while after upload before a playback ID exists,
   // even once the asset record itself isn't "processing" any more — poll
   // until the stream is actually ready instead of leaving the player stuck
@@ -202,6 +197,29 @@ export default function ReviewPage({ params }: { params: { id: string } }) {
     const next: Comment[] = data.comments ?? []
     setComments((prev) => (sameData(prev, next) ? prev : next))
   }, 6000, !loading && !!asset)
+
+  // A cancel that arrived after the file was saved: say so and show the video.
+  // This runs whenever the server answers, with `asset` still the version the
+  // cancel was pressed on, so nothing is applied once another one is open.
+  const handleCancelTooLate = async () => {
+    showToast(CANCEL_TOO_LATE_MESSAGE, 'error')
+    const assetId = asset?.id
+    if (!assetId) return
+    const headers = token ? { Authorization: `Bearer ${token}` } : undefined
+    try {
+      const [assetRes, versionsRes] = await Promise.all([
+        fetch(`/api/assets/${assetId}`, { headers }),
+        fetch(`/api/assets/${assetId}/versions`, { headers }),
+      ])
+      const fresh: { asset?: Asset } = assetRes.ok ? await assetRes.json() : {}
+      const lineage: { versions?: VersionEntry[] } = versionsRes.ok ? await versionsRes.json() : {}
+      if (assetIdRef.current !== assetId) return // switched versions meanwhile
+      if (fresh.asset) setAsset(fresh.asset)
+      if (lineage.versions) setVersions(lineage.versions)
+    } catch {
+      // Only a refresh: the message is already shown and a reload catches up.
+    }
+  }
 
   const handleSwitchVersion = async (targetId: string) => {
     setShowVersions(false)
