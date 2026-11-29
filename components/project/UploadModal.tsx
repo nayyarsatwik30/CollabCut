@@ -8,7 +8,11 @@ import { invalidateStorageUsage } from '@/lib/useStorageUsage'
 import { Orb } from '@/components/ui/Orb'
 import { Button } from '@/components/ui/Button'
 import { IconButton } from '@/components/ui/IconButton'
-import { NO_CONNECTION_MESSAGE, UploadCancelledError, uploadOriginal } from '@/lib/original-upload-client'
+import { NO_CONNECTION_MESSAGE, UploadCancelledError, cancelUpload, uploadOriginal } from '@/lib/original-upload-client'
+
+// Generous, because giving up on a request the server then finishes leaves an
+// asset row behind that nothing here knows how to cancel.
+const START_TIMEOUT_MS = 2 * 60_000
 
 interface UploadModalProps {
   projectId: string
@@ -38,17 +42,6 @@ export function UploadModal({ projectId, onClose, onUploaded, linkedAsset, cutTy
   const uploadInfoRef = useRef<{ assetId: string; uploadId: string; cancelToken: string } | null>(null)
   const cancelledRef = useRef(false)
 
-  const cancelOnServer = async (info: { assetId: string; uploadId: string; cancelToken: string }) => {
-    try {
-      await fetch(`/api/assets/${info.assetId}/cancel-upload`, {
-        method: 'POST',
-        keepalive: true, // still completes if the tab is closed right after cancelling
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ upload_id: info.uploadId, cancel_token: info.cancelToken }),
-      })
-    } catch { /* nothing more to do from here */ }
-  }
-
   const uploadInProgress = state === 'requesting' || state === 'uploading'
 
   useEffect(() => {
@@ -67,9 +60,9 @@ export function UploadModal({ projectId, onClose, onUploaded, linkedAsset, cutTy
     cancelledRef.current = true
     abortRef.current?.abort()
     // Server cleanup (Mux cancel + row update) runs in the background so the
-    // modal closes at once; cancelOnServer swallows its own failures.
+    // modal closes at once; cancelUpload swallows its own failures.
     const info = uploadInfoRef.current
-    if (info) void cancelOnServer(info)
+    if (info) void cancelUpload(info)
     onClose()
   }
 
@@ -94,9 +87,11 @@ export function UploadModal({ projectId, onClose, onUploaded, linkedAsset, cutTy
       if (!navigator.onLine) throw new Error(NO_CONNECTION_MESSAGE)
 
       // Ask our API to create the asset row and start the B2 upload. fetch() only rejects when the
-      // request never got through, which would otherwise surface as a bare
-      // "Failed to fetch".
+      // request never got through or missed its deadline, which would otherwise
+      // surface as a bare "Failed to fetch". Not retried: every call creates a
+      // new asset row.
       const res = await fetch('/api/assets/upload', {
+        signal: AbortSignal.timeout(START_TIMEOUT_MS),
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -119,6 +114,7 @@ export function UploadModal({ projectId, onClose, onUploaded, linkedAsset, cutTy
       }
 
       const { asset, upload_token, part_size, total_parts, upload_id, cancel_token } = await res.json()
+        .catch(() => { throw new Error(NO_CONNECTION_MESSAGE) })
       uploadInfoRef.current = {
         assetId: asset.id,
         uploadId: upload_id,
@@ -127,7 +123,7 @@ export function UploadModal({ projectId, onClose, onUploaded, linkedAsset, cutTy
 
       // Cancelled while the request was in flight: the row exists now, so undo it.
       if (cancelledRef.current) {
-        await cancelOnServer(uploadInfoRef.current)
+        await cancelUpload(uploadInfoRef.current)
         return
       }
 
@@ -158,7 +154,7 @@ export function UploadModal({ projectId, onClose, onUploaded, linkedAsset, cutTy
       // safe even when the failure came from the final step.
       const info = uploadInfoRef.current
       uploadInfoRef.current = null
-      if (info) void cancelOnServer(info)
+      if (info) void cancelUpload(info)
       setError(err instanceof Error ? err.message : 'Upload failed')
       setState('error')
     }

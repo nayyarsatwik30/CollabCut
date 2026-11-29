@@ -28,6 +28,12 @@ const OFFLINE_GIVE_UP_MS = 60_000
 const STALL_GIVE_UP_MS = 12 * 60_000
 const PART_ATTEMPTS = 10
 const COMPLETE_ATTEMPTS = 5
+const CANCEL_ATTEMPTS = 3
+// Deadlines for the small JSON requests to our own server, from sending until
+// the whole reply is read. Completing waits on B2 and Mux, so it gets longer.
+const PART_URL_TIMEOUT_MS = 60_000
+const COMPLETE_TIMEOUT_MS = 3 * 60_000
+const CANCEL_TIMEOUT_MS = 60_000
 
 export interface OriginalUploadSession {
   uploadToken: string
@@ -73,18 +79,32 @@ function waitForOnline({ onStatus, signal }: Handlers): Promise<void> {
   })
 }
 
-async function postJson(path: string, body: object): Promise<Record<string, unknown>> {
-  let res: Response
+// A missed deadline throws like a dropped connection (no status), so the
+// callers retry it the same way.
+async function postJson(path: string, body: object, timeoutMs: number, signal?: AbortSignal): Promise<Record<string, unknown>> {
+  throwIfCancelled(signal)
+  const request = new AbortController()
+  const abort = () => request.abort()
+  const timer = setTimeout(abort, timeoutMs)
+  signal?.addEventListener('abort', abort, { once: true })
   try {
-    res = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
-  } catch {
-    throw new UploadHttpError(DROPPED_MESSAGE)
+    const res = await fetch(path, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: request.signal,
+    })
+    const data = await res.json().catch(() => ({})) as Record<string, unknown>
+    // An abort while reading the body lands in the catch above.
+    if (request.signal.aborted) throw new UploadHttpError(DROPPED_MESSAGE)
+    if (!res.ok) {
+      throw new UploadHttpError(typeof data.error === 'string' ? data.error : 'Upload failed. Please try again.', res.status)
+    }
+    return data
+  } catch (err) {
+    throwIfCancelled(signal)
+    throw err instanceof UploadHttpError ? err : new UploadHttpError(DROPPED_MESSAGE)
+  } finally {
+    clearTimeout(timer)
+    signal?.removeEventListener('abort', abort)
   }
-  const data = await res.json().catch(() => ({})) as Record<string, unknown>
-  if (!res.ok) {
-    throw new UploadHttpError(typeof data.error === 'string' ? data.error : 'Upload failed. Please try again.', res.status)
-  }
-  return data
 }
 
 // One PUT straight to B2. No Authorization or custom headers: the presigned
@@ -122,8 +142,13 @@ function putPart(url: string, blob: Blob, onLoaded: (bytes: number) => void, sig
 
 // Also swaps in the renewed token the server sends back, which is what keeps a
 // days-long upload authorized: every later request must use the newest one.
-async function fetchPartUrl(session: OriginalUploadSession, partNumber: number): Promise<string> {
-  const data = await postJson('/api/assets/original/part', { uploadToken: session.uploadToken, partNumbers: [partNumber] })
+async function fetchPartUrl(session: OriginalUploadSession, partNumber: number, signal?: AbortSignal): Promise<string> {
+  const data = await postJson(
+    '/api/assets/original/part',
+    { uploadToken: session.uploadToken, partNumbers: [partNumber] },
+    PART_URL_TIMEOUT_MS,
+    signal,
+  )
   if (typeof data.uploadToken === 'string') session.uploadToken = data.uploadToken
   const urls = data.urls as { partNumber: number; url: string }[] | undefined
   const url = urls?.find((u) => u.partNumber === partNumber)?.url
@@ -145,7 +170,7 @@ async function uploadPart(file: File, session: OriginalUploadSession, partNumber
     await waitForOnline(handlers)
     let sending = false
     try {
-      url ??= await fetchPartUrl(session, partNumber)
+      url ??= await fetchPartUrl(session, partNumber, handlers.signal)
       sending = true
       await putPart(url, blob, onLoaded, handlers.signal)
       handlers.onStatus('')
@@ -162,6 +187,25 @@ async function uploadPart(file: File, session: OriginalUploadSession, partNumber
       handlers.onStatus(`Connection problem - retrying (${PART_ATTEMPTS - attempt} attempts left)`)
       await sleep(Math.min(3000 * attempt, 30_000), handlers.signal)
     }
+  }
+}
+
+// Asks the server to undo an unfinished upload. Best effort: it is retried on a
+// timeout, dropped connection or server error (repeating it is safe), and never
+// throws.
+export async function cancelUpload(info: { assetId: string; uploadId: string; cancelToken: string }): Promise<void> {
+  for (let attempt = 1; attempt <= CANCEL_ATTEMPTS; attempt++) {
+    try {
+      const res = await fetch(`/api/assets/${info.assetId}/cancel-upload`, {
+        method: 'POST',
+        keepalive: true, // still completes if the tab is closed right after cancelling
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ upload_id: info.uploadId, cancel_token: info.cancelToken }),
+        signal: AbortSignal.timeout(CANCEL_TIMEOUT_MS),
+      })
+      if (!isRetryable(res.status)) return
+    } catch { /* no reply: try again */ }
+    if (attempt < CANCEL_ATTEMPTS) await sleep(3000 * attempt)
   }
 }
 
@@ -184,7 +228,7 @@ export async function uploadOriginal(file: File, started: OriginalUploadSession,
     throwIfCancelled(handlers.signal)
     await waitForOnline(handlers)
     try {
-      await postJson('/api/assets/original/complete', { uploadToken: session.uploadToken })
+      await postJson('/api/assets/original/complete', { uploadToken: session.uploadToken }, COMPLETE_TIMEOUT_MS, handlers.signal)
       handlers.onProgress(100)
       return
     } catch (err) {
