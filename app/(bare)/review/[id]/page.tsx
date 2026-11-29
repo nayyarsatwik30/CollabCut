@@ -8,7 +8,7 @@ import { TopBar } from '@/components/layout/TopBar'
 import { VideoPlayer, VideoPlayerHandle } from '@/components/review/VideoPlayer'
 import { CommentPanel } from '@/components/review/CommentPanel'
 import { ShareModal } from '@/components/review/ShareModal'
-import { UploadModal } from '@/components/project/UploadModal'
+import { CANCEL_TOO_LATE_MESSAGE, UploadModal } from '@/components/project/UploadModal'
 import { StatusBadge, Avatar } from '@/components/ui/Badge'
 import { PriorityBadge } from '@/components/PriorityBadge'
 import { PriorityMenu } from '@/components/PriorityMenu'
@@ -156,6 +156,11 @@ export default function ReviewPage({ params }: { params: { id: string } }) {
     }
 
     setLoading(false)
+  }
+
+  const handleCancelTooLate = () => {
+    showToast(CANCEL_TOO_LATE_MESSAGE, 'error')
+    loadData()
   }
 
   // Mux can take a little while after upload before a playback ID exists,
@@ -886,6 +891,7 @@ export default function ReviewPage({ params }: { params: { id: string } }) {
             cutType="board"
             linkedAsset={{ id: asset.id, name: asset.name }}
             onClose={() => setShowUploadModal(false)}
+            onCancelTooLate={handleCancelTooLate}
             onUploaded={async () => {
               setShowUploadModal(false)
               const versionsRes = await fetch(`/api/assets/${asset.id}/versions`, {
@@ -912,6 +918,7 @@ export default function ReviewPage({ params }: { params: { id: string } }) {
             projectId={asset.project_id}
             cutType="custom"
             onClose={() => setShowUploadModal(false)}
+            onCancelTooLate={handleCancelTooLate}
             onUploaded={() => {
               setShowUploadModal(false)
               showToast('New cut uploaded!', 'success')
@@ -926,6 +933,7 @@ export default function ReviewPage({ params }: { params: { id: string } }) {
           projectId={asset.project_id}
           fulfillAssetId={asset.id}
           onClose={() => setShowFulfillModal(false)}
+          onCancelTooLate={handleCancelTooLate}
           onUploaded={async () => {
             setShowFulfillModal(false)
             const [assetRes, versionsRes] = await Promise.all([

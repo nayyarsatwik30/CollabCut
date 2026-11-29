@@ -61,7 +61,18 @@ export async function POST(req: NextRequest, { params }: { params: { id: string 
   )
   const claimed = claimResult.rows[0]
   if (!claimed) {
-    return NextResponse.json({ error: 'Upload already finished and is being processed' }, { status: 409 })
+    // Tells the browser whether the video was kept, so it can say the cancel
+    // came too late. A claim can also be lost to another cancel finishing first.
+    const saved = await migrationDb.query(
+      `SELECT 1 FROM assets
+       WHERE id = $1 AND mux_upload_id = $2 AND deleted_at IS NULL
+         AND (original_b2_key IS NOT NULL OR mux_asset_id IS NOT NULL)`,
+      [params.id, upload_id]
+    )
+    return NextResponse.json(
+      { error: 'Upload already finished and is being processed', file_saved: saved.rows.length > 0 },
+      { status: 409 }
+    )
   }
 
   if (isB2RowUploadId(upload_id)) {

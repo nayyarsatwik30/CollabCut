@@ -10,10 +10,15 @@ import { Button } from '@/components/ui/Button'
 import { IconButton } from '@/components/ui/IconButton'
 import { NO_CONNECTION_MESSAGE, UploadCancelledError, cancelUpload, uploadOriginal } from '@/lib/original-upload-client'
 
+export const CANCEL_TOO_LATE_MESSAGE = "Too late to cancel — your file was saved. Delete the video if you don't want it."
+
 interface UploadModalProps {
   projectId: string
   onClose: () => void
   onUploaded: () => void
+  // Called, after the modal has closed, if the server kept the file despite a
+  // cancel: the page says so and refreshes.
+  onCancelTooLate: () => void
   linkedAsset?: { id: string; name: string }
   cutType?: 'custom' | 'board'
   fulfillAssetId?: string
@@ -21,7 +26,7 @@ interface UploadModalProps {
 
 type UploadState = 'idle' | 'requesting' | 'uploading' | 'processing' | 'done' | 'error'
 
-export function UploadModal({ projectId, onClose, onUploaded, linkedAsset, cutType = 'board', fulfillAssetId }: UploadModalProps) {
+export function UploadModal({ projectId, onClose, onUploaded, onCancelTooLate, linkedAsset, cutType = 'board', fulfillAssetId }: UploadModalProps) {
   const { data: session, status } = useSession()
   const fileRef = useRef<HTMLInputElement>(null)
   const [state, setState] = useState<UploadState>('idle')
@@ -58,7 +63,13 @@ export function UploadModal({ projectId, onClose, onUploaded, linkedAsset, cutTy
     // Server cleanup (Mux cancel + row update) runs in the background so the
     // modal closes at once; cancelUpload swallows its own failures.
     const info = uploadInfoRef.current
-    if (info) void cancelUpload(info)
+    if (info) {
+      void cancelUpload(info).then((fileSaved) => {
+        if (!fileSaved) return
+        invalidateStorageUsage()
+        onCancelTooLate()
+      })
+    }
     onClose()
   }
 

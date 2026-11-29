@@ -192,8 +192,9 @@ async function uploadPart(file: File, session: OriginalUploadSession, partNumber
 
 // Asks the server to undo an unfinished upload. Best effort: it is retried on a
 // timeout, dropped connection or server error (repeating it is safe), and never
-// throws.
-export async function cancelUpload(info: { assetId: string; uploadId: string; cancelToken: string }): Promise<void> {
+// throws. Resolves true only if the server answered that it was too late because
+// the file is already saved.
+export async function cancelUpload(info: { assetId: string; uploadId: string; cancelToken: string }): Promise<boolean> {
   for (let attempt = 1; attempt <= CANCEL_ATTEMPTS; attempt++) {
     try {
       const res = await fetch(`/api/assets/${info.assetId}/cancel-upload`, {
@@ -203,10 +204,14 @@ export async function cancelUpload(info: { assetId: string; uploadId: string; ca
         body: JSON.stringify({ upload_id: info.uploadId, cancel_token: info.cancelToken }),
         signal: AbortSignal.timeout(CANCEL_TIMEOUT_MS),
       })
-      if (!isRetryable(res.status)) return
+      if (!isRetryable(res.status)) {
+        const data = await res.json().catch(() => ({})) as { file_saved?: unknown }
+        return data.file_saved === true
+      }
     } catch { /* no reply: try again */ }
     if (attempt < CANCEL_ATTEMPTS) await sleep(3000 * attempt)
   }
+  return false
 }
 
 // Uploads every part, then finalizes. Resolves only once the server confirmed
