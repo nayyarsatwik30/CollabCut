@@ -1,6 +1,19 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { migrationDb } from '@/lib/migrationDb'
 import { mux } from '@/lib/mux'
+import { markMuxAssetReady, reconcileOriginalMuxAsset } from '@/lib/asset-original'
+import { UUID_RE } from '@/lib/comment-attachments'
+
+// The fields of a video.asset.* event this route reads.
+interface MuxAssetEventData {
+  id: string
+  upload_id?: string
+  passthrough?: string
+  duration?: number
+  playback_ids?: { id: string }[]
+}
+
+const ASSET_EVENTS = ['video.asset.created', 'video.asset.ready', 'video.asset.errored']
 
 export async function POST(req: NextRequest) {
   // Signature is computed over the exact raw bytes Mux sent - req.json()
@@ -14,47 +27,38 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: 'Invalid webhook signature' }, { status: 401 })
   }
 
-  const { type, data } = event as any
+  const { type, data } = event as unknown as { type: string; data: MuxAssetEventData }
+  if (!ASSET_EVENTS.includes(type)) return NextResponse.json({ received: true })
+
+  // An asset created from a B2 original carries our asset id as passthrough.
+  // This records it on the row (the event can beat our own write), or deletes
+  // it if the row already has a different one. A failure answers 500 so Mux
+  // delivers the event again.
+  if (data.passthrough && UUID_RE.test(data.passthrough)) {
+    try {
+      if (!(await reconcileOriginalMuxAsset(data.passthrough, data.id))) {
+        return NextResponse.json({ received: true })
+      }
+    } catch (err) {
+      console.error('mux webhook reconcile failed', (err as Error).name)
+      return NextResponse.json({ error: 'Could not process the event' }, { status: 500 })
+    }
+  }
 
   if (type === 'video.asset.ready') {
-    const muxAssetId  = data.id
-    const playbackId  = data.playback_ids?.[0]?.id
-    const durationSec = data.duration
-
-    // Only leave the "processing" state once a playback ID actually exists —
-    // otherwise the review page would show a video player with no stream to
-    // play, since mux_playback_id would stay null indefinitely.
-    const updated = await migrationDb.query(
-      `UPDATE assets
-       SET mux_asset_id = $1,
-           duration_sec = $2
-           ${playbackId ? ", mux_playback_id = $3, status = 'in_review'" : ''}
-       WHERE mux_upload_id = $${playbackId ? 4 : 3}
-       RETURNING id, project_id`,
-      playbackId
-        ? [muxAssetId, durationSec, playbackId, data.upload_id]
-        : [muxAssetId, durationSec, data.upload_id]
-    )
-    const updatedAsset = updated.rows[0]
-
-    // First asset in this project to ever finish processing becomes the
-    // permanent project-card cover, never overwritten again (see
-    // lib/project-covers.ts). The IS NULL guard makes this a no-op once a
-    // project already has a pin, safely even under concurrent webhooks.
-    if (playbackId && updatedAsset) {
-      await migrationDb.query(
-        `UPDATE projects
-         SET cover_asset_id = $1, cover_playback_id = $2
-         WHERE id = $3 AND cover_asset_id IS NULL`,
-        [updatedAsset.id, playbackId, updatedAsset.project_id]
-      )
-    }
+    await markMuxAssetReady({
+      muxAssetId: data.id,
+      uploadId: data.upload_id ?? null,
+      playbackId: data.playback_ids?.[0]?.id ?? null,
+      durationSec: data.duration ?? null,
+    })
   }
 
   if (type === 'video.asset.errored') {
     await migrationDb.query(
-      `UPDATE assets SET status = 'processing' WHERE mux_upload_id = $1`,
-      [data.upload_id]
+      `UPDATE assets SET status = 'processing', mux_ingest_failed_at = now()
+       WHERE mux_asset_id = $1 OR mux_upload_id = $2`,
+      [data.id, data.upload_id ?? null]
     )
   }
 

@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { migrationDb } from '@/lib/migrationDb'
 import { requireAuth, hasWorkspaceRole, isAssignedEditor } from '@/lib/api-auth'
+import { ingestStatus } from '@/lib/asset-original'
 
 export async function GET(req: NextRequest, { params }: { params: { id: string } }) {
   // requireAuth only needs the request's bearer token; this asset/workspace
@@ -36,6 +37,9 @@ export async function GET(req: NextRequest, { params }: { params: { id: string }
   const data = dataResult.rows[0]
 
   if (!data) return NextResponse.json({ error: 'Not found' }, { status: 404 })
+
+  // Only a video with a file but no stream yet can have failed processing.
+  if (data.mux_upload_id && !data.mux_playback_id) Object.assign(data, await ingestStatus(params.id))
 
   // Content Brief (raw_file_url/notes/reference/deadline) is only ever set on
   // the original New Content placeholder row, not on later versions - it's a

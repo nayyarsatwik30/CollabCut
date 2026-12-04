@@ -1,6 +1,6 @@
 'use client'
 
-import { UploadModal } from '@/components/project/UploadModal'
+import { CANCEL_TOO_LATE_MESSAGE, UploadModal } from '@/components/project/UploadModal'
 import { RawFootageArchive } from '@/components/project/RawFootageArchive'
 import { useState, useEffect, useRef } from 'react'
 import Link from 'next/link'
@@ -370,6 +370,13 @@ export default function ProjectPage({ params }: { params: { id: string } }) {
 
   loadDataRef.current = loadData
 
+  // Runs whenever the server answers, so it reloads through the ref: whatever
+  // project is open by then.
+  const handleCancelTooLate = () => {
+    showToast(CANCEL_TOO_LATE_MESSAGE, 'error')
+    loadDataRef.current()
+  }
+
   const handleDeleteAsset = async (e: React.MouseEvent, id: string) => {
     e.preventDefault()
     e.stopPropagation()
@@ -520,6 +527,7 @@ export default function ProjectPage({ params }: { params: { id: string } }) {
             cutType="custom"
             onClose={() => setShowUploadCustom(false)}
             onUploaded={() => { setShowUploadCustom(false); loadData() }}
+            onCancelTooLate={handleCancelTooLate}
           />
         )}
         {showUploadBoard && (
@@ -528,6 +536,7 @@ export default function ProjectPage({ params }: { params: { id: string } }) {
             cutType="board"
             onClose={() => setShowUploadBoard(false)}
             onUploaded={() => { setShowUploadBoard(false); loadData() }}
+            onCancelTooLate={handleCancelTooLate}
           />
         )}
 

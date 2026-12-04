@@ -8,7 +8,9 @@ import { TopBar } from '@/components/layout/TopBar'
 import { VideoPlayer, VideoPlayerHandle } from '@/components/review/VideoPlayer'
 import { CommentPanel } from '@/components/review/CommentPanel'
 import { ShareModal } from '@/components/review/ShareModal'
-import { UploadModal } from '@/components/project/UploadModal'
+import {
+  CANCEL_TOO_LATE_IN_PROJECT_MESSAGE, CANCEL_TOO_LATE_MESSAGE, UploadModal,
+} from '@/components/project/UploadModal'
 import { StatusBadge, Avatar } from '@/components/ui/Badge'
 import { PriorityBadge } from '@/components/PriorityBadge'
 import { PriorityMenu } from '@/components/PriorityMenu'
@@ -30,6 +32,9 @@ interface Asset {
   status: string
   mux_playback_id: string | null
   mux_upload_id: string | null
+  // Sent only while the video has a file but no stream yet.
+  processing_failed?: boolean
+  can_retry?: boolean
   project_id: string
   project_name?: string | null
   is_complete?: boolean
@@ -77,6 +82,9 @@ interface Comment {
 const SHOW_ANNOTATE_TOOLBAR = false
 const SHOW_DRAW_TOOL = false
 
+// Longer than the server's own Mux calls can normally take.
+const RETRY_PROCESSING_TIMEOUT_MS = 3 * 60_000
+
 export default function ReviewPage({ params }: { params: { id: string } }) {
   const router = useRouter()
   const { session, ready } = useSessionGuard()
@@ -98,6 +106,7 @@ export default function ReviewPage({ params }: { params: { id: string } }) {
   const [sideTab, setSideTab] = useState<SideTab>('notes')
   const [shareOpen, setShareOpen] = useState(false)
   const [togglingComplete, setTogglingComplete] = useState(false)
+  const [retryingProcessing, setRetryingProcessing] = useState(false)
   const [drawTool, setDrawTool] = useState<AnnotationTool>(null)
   const [hasAnnotations, setHasAnnotations] = useState(false)
 
@@ -190,6 +199,29 @@ export default function ReviewPage({ params }: { params: { id: string } }) {
     const next: Comment[] = data.comments ?? []
     setComments((prev) => (sameData(prev, next) ? prev : next))
   }, 6000, !loading && !!asset)
+
+  // A cancel that arrived after the file was saved: say so and show the video.
+  // This runs whenever the server answers, with `asset` still the version the
+  // cancel was pressed on, so nothing is applied once another one is open.
+  const handleCancelTooLate = async () => {
+    showToast(CANCEL_TOO_LATE_MESSAGE, 'error')
+    const assetId = asset?.id
+    if (!assetId) return
+    const headers = token ? { Authorization: `Bearer ${token}` } : undefined
+    try {
+      const [assetRes, versionsRes] = await Promise.all([
+        fetch(`/api/assets/${assetId}`, { headers }),
+        fetch(`/api/assets/${assetId}/versions`, { headers }),
+      ])
+      const fresh: { asset?: Asset } = assetRes.ok ? await assetRes.json() : {}
+      const lineage: { versions?: VersionEntry[] } = versionsRes.ok ? await versionsRes.json() : {}
+      if (assetIdRef.current !== assetId) return // switched versions meanwhile
+      if (fresh.asset) setAsset(fresh.asset)
+      if (lineage.versions) setVersions(lineage.versions)
+    } catch {
+      // Only a refresh: the message is already shown and a reload catches up.
+    }
+  }
 
   const handleSwitchVersion = async (targetId: string) => {
     setShowVersions(false)
@@ -390,6 +422,30 @@ export default function ReviewPage({ params }: { params: { id: string } }) {
       setAsset((prev) => (prev ? { ...prev, priority: previousPriority } : prev))
       showToast('Failed to update priority', 'info')
     }
+  }
+
+  // Has Mux ingest the saved original again. The server limits how often.
+  const handleRetryProcessing = async () => {
+    if (!asset || retryingProcessing) return
+    const assetId = asset.id
+    setRetryingProcessing(true)
+    try {
+      const res = await fetch('/api/assets/original/complete', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ assetId }),
+        signal: AbortSignal.timeout(RETRY_PROCESSING_TIMEOUT_MS),
+      })
+      if (res.ok) {
+        setAsset((prev) => (prev?.id === assetId ? { ...prev, processing_failed: false } : prev))
+      } else {
+        const data: { error?: string } = await res.json().catch(() => ({}))
+        showToast(data.error ?? 'Could not retry processing', 'error')
+      }
+    } catch {
+      showToast('Could not retry processing. Check your connection.', 'error')
+    }
+    setRetryingProcessing(false)
   }
 
   const DRAW_TOOLS: { key: AnnotationTool; icon: React.ElementType; label: string }[] = [
@@ -662,6 +718,20 @@ export default function ReviewPage({ params }: { params: { id: string } }) {
                 </Button>
               </div>
             </div>
+          ) : awaitingStream && asset.processing_failed ? (
+            <div className="flex-1 flex items-center justify-center">
+              <div className="text-center">
+                <p className="text-white text-[13px] font-medium mb-1">Processing failed</p>
+                <p className="text-white/50 text-[11px] mb-4">
+                  {asset.can_retry ? 'Your file is saved. Retry without uploading it again.' : 'Please upload this video again.'}
+                </p>
+                {asset.can_retry && (
+                  <Button onClick={handleRetryProcessing} disabled={retryingProcessing} size="sm" className="mx-auto">
+                    {retryingProcessing ? 'Retrying…' : 'Retry processing'}
+                  </Button>
+                )}
+              </div>
+            </div>
           ) : awaitingStream ? (
             <div className="flex-1 flex items-center justify-center">
               <div className="text-center">
@@ -841,6 +911,7 @@ export default function ReviewPage({ params }: { params: { id: string } }) {
             cutType="board"
             linkedAsset={{ id: asset.id, name: asset.name }}
             onClose={() => setShowUploadModal(false)}
+            onCancelTooLate={handleCancelTooLate}
             onUploaded={async () => {
               setShowUploadModal(false)
               const versionsRes = await fetch(`/api/assets/${asset.id}/versions`, {
@@ -867,6 +938,7 @@ export default function ReviewPage({ params }: { params: { id: string } }) {
             projectId={asset.project_id}
             cutType="custom"
             onClose={() => setShowUploadModal(false)}
+            onCancelTooLate={() => showToast(CANCEL_TOO_LATE_IN_PROJECT_MESSAGE, 'error')}
             onUploaded={() => {
               setShowUploadModal(false)
               showToast('New cut uploaded!', 'success')
@@ -881,6 +953,7 @@ export default function ReviewPage({ params }: { params: { id: string } }) {
           projectId={asset.project_id}
           fulfillAssetId={asset.id}
           onClose={() => setShowFulfillModal(false)}
+          onCancelTooLate={handleCancelTooLate}
           onUploaded={async () => {
             setShowFulfillModal(false)
             const [assetRes, versionsRes] = await Promise.all([
